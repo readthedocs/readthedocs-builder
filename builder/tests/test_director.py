@@ -8,6 +8,7 @@ client — and each decomposed method is asserted independently. See
 ``make_director`` in conftest.
 """
 
+import io
 import os
 from pathlib import Path
 from unittest import mock
@@ -902,43 +903,86 @@ def test_install_build_tools_cache_miss_bootstraps_virtualenv(docroot):
     assert any(a[:4] == ("python", "-mpip", "install", "-U") for a in argvs)
 
 
+def _cached_tools_storage(data=b"tarball"):
+    storage = mock.MagicMock()
+    storage.exists.return_value = True
+    storage.open.side_effect = lambda *args, **kwargs: io.BytesIO(data)
+    return storage
+
+
 def test_install_build_tools_cache_hit_skips_virtualenv_bootstrap(docroot):
     # Cached tarballs already ship virtualenv + setuptools, so we must not
     # reinstall them — this is what upstream does and what ``build.commands``
     # builds rely on to keep their environment untouched.
     director = make_director(SPHINX)
-    storage = mock.MagicMock()
-    storage.exists.return_value = True
-    storage.open.return_value = mock.MagicMock()
-    with mock.patch("builder.storage.get_storage", return_value=storage), mock.patch(
-        "builder.storage.extract_tarball_to"
-    ):
+    os.makedirs(director.data.project.doc_path, exist_ok=True)
+    with mock.patch("builder.storage.get_storage", return_value=_cached_tools_storage()):
         director.install_build_tools()
     argvs = [c.args for c in director.build_environment.run.call_args_list]
     assert not any(a[:2] == ("python", "-mpip") for a in argvs)
 
 
-def test_install_build_tools_cache_hit_extracts_tarball(docroot):
+def test_install_build_tools_cache_hit_extracts_tarball_in_container(docroot):
     director = make_director(SPHINX)
-    storage = mock.MagicMock()
-    storage.exists.return_value = True
-    storage.open.return_value = mock.MagicMock()
-    with mock.patch("builder.storage.get_storage", return_value=storage), mock.patch(
-        "builder.storage.extract_tarball_to"
-    ) as extract:
+    doc_path = director.data.project.doc_path
+    os.makedirs(doc_path, exist_ok=True)
+
+    seen = {}
+
+    def run(*args, **kwargs):
+        if args and args[0] == binaries.TAR:
+            tarball = Path(args[2])
+            seen["tarball"] = tarball
+            seen["content"] = tarball.read_bytes()
+            seen["mode"] = tarball.stat().st_mode & 0o777
+        return mock.MagicMock()
+
+    director.build_environment.run.side_effect = run
+    with mock.patch("builder.storage.get_storage", return_value=_cached_tools_storage(b"data")):
         director.install_build_tools()
-    extract.assert_called_once()
+
     calls = director.build_environment.run.call_args_list
+    tar_calls = [c for c in calls if c.args and c.args[0] == binaries.TAR]
+    assert tar_calls
+    for call in tar_calls:
+        assert call.args[1] == "-xzf"
+        assert call.args[3] == "-C"
+        assert call.args[4].startswith("/home/docs/.asdf/installs/")
+        # Extraction runs as the unprivileged build user, never as root.
+        assert call.kwargs.get("user") is None
+        assert call.kwargs["record"] is False
+
+    # The tarball is written to a fresh, readable file inside the project's
+    # path, and removed afterwards.
+    assert seen["tarball"].parent == Path(doc_path)
+    assert seen["tarball"].name.startswith("tool-")
+    assert seen["content"] == b"data"
+    assert seen["mode"] == 0o644
+    assert not seen["tarball"].exists()
+
     argvs = [c.args for c in calls]
-    # The root-owned extracted tree is handed to the build user (as root)
-    # before the docs-user ``mv`` can rename out of it.
-    chown_idx = next(i for i, a in enumerate(argvs) if a and a[0] == binaries.CHOWN)
-    mv_idx = next(i for i, a in enumerate(argvs) if a and a[0] == binaries.MV)
-    assert calls[chown_idx].kwargs["user"] == "root"
-    assert "--recursive" in calls[chown_idx].args
-    assert chown_idx < mv_idx
+    # Nothing is extracted on the host nor chowned as root.
+    assert not any(a and a[0] in ("/usr/bin/chown", binaries.MV) for a in argvs)
+    assert not os.path.exists(os.path.join(doc_path, "tools"))
     # asdf install is NOT called on a hit.
     assert not any(a[:2] == ("asdf", "install") for a in argvs)
+
+
+def test_install_build_tools_cache_hit_does_not_follow_symlinks(docroot, tmp_path):
+    # User code in the container can plant symlinks in the project's path
+    # (e.g. the old ``tools`` extraction dir) pointing anywhere on the host.
+    director = make_director(SPHINX)
+    doc_path = director.data.project.doc_path
+    os.makedirs(doc_path, exist_ok=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    os.symlink(outside, os.path.join(doc_path, "tools"))
+
+    with mock.patch("builder.storage.get_storage", return_value=_cached_tools_storage()):
+        director.install_build_tools()
+
+    assert list(outside.iterdir()) == []
+    assert [p.name for p in Path(doc_path).iterdir()] == ["tools"]
 
 
 # ---------------------------------------------------------------------------

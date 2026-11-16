@@ -10,6 +10,8 @@ minus Celery.
 """
 
 import os
+import shutil
+import tempfile
 from dataclasses import dataclass
 from dataclasses import field
 from pathlib import Path
@@ -601,37 +603,47 @@ class BuildDirector:
             tool_version_cached = build_tools_storage.exists(tool_path)
 
             if tool_version_cached:
-                from builder.storage import extract_tarball_to
-
-                remote_fd = build_tools_storage.open(tool_path, mode="rb")
-                # Extract on the shared volume between host and container; the
-                # path layout matches asdf's ``installs/<tool>/<version>``.
-                extract_path = os.path.join(self.data.project.doc_path, "tools")
-                extract_tarball_to(remote_fd, extract_path)
-
-                # ``extract_tarball_to`` unpacks in the (root) runner, so the
-                # tree is root-owned. Hand it to the build user before the
-                # docs-user ``mv`` (and later asdf/pip writes) can touch it.
-                self.build_environment.run(
-                    binaries.CHOWN,
-                    "--recursive",
-                    f"{settings.RTD_DOCKER_USER}:{settings.RTD_DOCKER_USER}",
-                    extract_path,
-                    user="root",
-                    record=False,
+                # SECURITY: the project's path is shared with the build container,
+                # where user code has already run, so it may contain symlinks
+                # pointing to arbitrary paths on the host. We never extract the
+                # archive from the host; instead we write it to a new file with a
+                # random name, so it never follows or reuses an existing path,
+                # and extract it from inside the container as the build user.
+                fd, tarball_path = tempfile.mkstemp(
+                    dir=self.data.project.doc_path,
+                    prefix="tool-",
+                    suffix=".tar.gz",
                 )
+                try:
+                    # ``mkstemp`` creates the file as ``0600`` owned by the runner's
+                    # user. In production that's ``docs`` (same uid as the container
+                    # user), so this isn't needed there; in the dev compose setup the
+                    # runner is root, and the container's ``docs`` user couldn't
+                    # read the file otherwise.
+                    # TODO: remove once both runner and container are always the same uid/gid.
+                    os.fchmod(fd, 0o644)
+                    with (
+                        os.fdopen(fd, "wb") as local_fd,
+                        build_tools_storage.open(tool_path, mode="rb") as remote_fd,
+                    ):
+                        shutil.copyfileobj(remote_fd, local_fd)
 
-                # Move the extracted ``<full_version>`` directory into asdf's
-                # canonical install location.
-                cmd = [
-                    binaries.MV,
-                    f"{extract_path}/{full_version}",
-                    os.path.join(
-                        settings.RTD_DOCKER_WORKDIR,
-                        f".asdf/installs/{tool}/{full_version}",
-                    ),
-                ]
-                self.build_environment.run(*cmd, record=False)
+                    # The archive contains a ``<full_version>/`` directory at its
+                    # root, matching asdf's ``installs/<tool>/<version>`` layout.
+                    cmd = [
+                        binaries.TAR,
+                        "-xzf",
+                        tarball_path,
+                        "-C",
+                        os.path.join(
+                            settings.RTD_DOCKER_WORKDIR,
+                            f".asdf/installs/{tool}",
+                        ),
+                    ]
+                    self.build_environment.run(*cmd, record=False)
+                finally:
+                    # ``unlink`` doesn't follow symlinks.
+                    Path(tarball_path).unlink(missing_ok=True)
             else:
                 log.debug(
                     "Cached version for tool not found.",
