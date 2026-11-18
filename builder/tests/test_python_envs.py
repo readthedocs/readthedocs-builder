@@ -8,16 +8,21 @@ in the same mock-``run`` style used for the doc backends: patch
 ``build_env.run`` and assert the argv each method emits.
 """
 
+import base64
 from unittest import mock
 
+import os
 import pytest
+
+import re
+import yaml
 from conftest import make_python_env
 
+from builder import binaries
+from builder.exceptions import UserFileNotFound
 from builder.config.models import PythonInstall
 from builder.config.models import PythonInstallRequirements
 from builder.config.models import UvInstall
-from builder.exceptions import SymlinkOutsideBasePath
-from builder.exceptions import UserFileNotFound
 from builder.python_envs import Conda
 from builder.python_envs import PythonEnvironment
 from builder.python_envs import UvEnv
@@ -29,7 +34,7 @@ SPHINX = {"sphinx": {"configuration": "conf.py"}}
 
 def _capture_run(env):
     """Patch ``env.build_env.run`` with a mock and return it for inspection."""
-    fake = mock.MagicMock(return_value=mock.MagicMock(successful=True, output=""))
+    fake = mock.MagicMock(return_value=mock.MagicMock(successful=True, failed=False, output=""))
     return mock.patch.object(env.build_env, "run", fake), fake
 
 
@@ -417,8 +422,9 @@ def test_conda_core_requirements_are_appended_to_environment_yml(docroot):
     with open(env_yml, "w") as fh:
         fh.write("name: test\ndependencies:\n  - numpy\n")
 
-    with mock.patch.object(env.build_env, "run"):
-        env._append_core_requirements()
+    # read_file/write_file go through the real (local) ``run`` here, doing the
+    # cat/base64 I/O against the host docroot that stands in for the mount.
+    env._append_core_requirements()
     import yaml
 
     with open(env_yml) as fh:
@@ -455,12 +461,17 @@ def test_uv_install_is_dispatched_from_install_requirements(docroot):
     install_uv.assert_called_once()
 
 
-def test_conda_append_core_requirements_is_quiet_when_the_file_is_missing(docroot):
+def test_conda_append_core_requirements_raises_when_the_file_is_missing(docroot):
     # The environment.yml passed validation (it exists next to the config) but
-    # isn't in the checkout path at build time -> read fails, warn, return.
+    # isn't in the checkout path at build time. The in-container ``test -e``
+    # reports it missing, which is surfaced as a clean ``UserFileNotFound``.
     env = _conda_env(docroot)
-    with mock.patch.object(env.build_env, "run"):
-        env._append_core_requirements()  # must not raise
+    os.makedirs(env.checkout_path, exist_ok=True)  # valid cwd, but no environment.yml
+
+    with pytest.raises(UserFileNotFound) as excinfo:
+        env._append_core_requirements()
+    assert excinfo.value.message_id == UserFileNotFound.FILE_NOT_FOUND
+    assert excinfo.value.format_values.get("filename") == "environment.yml"
 
 
 def test_conda_append_core_requirements_merges_an_existing_pip_section(docroot):
@@ -472,8 +483,9 @@ def test_conda_append_core_requirements_merges_an_existing_pip_section(docroot):
     with open(env_yml, "w") as fh:
         fh.write("name: test\ndependencies:\n  - numpy\n  - pip:\n    - requests\n")
 
-    with mock.patch.object(env.build_env, "run"):
-        env._append_core_requirements()
+    # read_file/write_file go through the real (local) ``run`` here, doing the
+    # cat/base64 I/O against the host docroot that stands in for the mount.
+    env._append_core_requirements()
 
     import yaml
 
@@ -504,8 +516,9 @@ def test_conda_environment_yml_may_symlink_inside_the_checkout(docroot):
         fh.write("name: test\ndependencies:\n  - numpy\n")
     os.symlink(real, os.path.join(env.checkout_path, "environment.yml"))
 
-    with mock.patch.object(env.build_env, "run"):
-        env._append_core_requirements()
+    # read_file/write_file go through the real (local) ``run`` here, doing the
+    # cat/base64 I/O against the host docroot that stands in for the mount.
+    env._append_core_requirements()
 
     import yaml
 
@@ -513,25 +526,47 @@ def test_conda_environment_yml_may_symlink_inside_the_checkout(docroot):
         assert "sphinx" in str(yaml.safe_load(fh))
 
 
-def test_conda_environment_yml_cannot_symlink_out_of_the_checkout(docroot, tmp_path):
+def test_conda_environment_yml_io_runs_inside_the_container(docroot):
     """
-    The runner reads and writes this from the *host*.
-
-    A symlink escaping the checkout would resolve against the instance's own
-    filesystem, so it must be refused on read rather than followed.
+    The read and the rewrite go through ``run`` (``docker exec`` in production)
+    rather than opening the file on the host, so the I/O can't race the user's
+    build commands. The read is a plain escaped ``cat``; the write is a raw
+    shell expression that carries the contents as base64 and escapes the
+    destination path, so neither can be parsed as part of the command.
     """
-    import os
-
     env = _conda_env(docroot, environment_yml="name: test\ndependencies:\n  - numpy\n")
-    os.makedirs(env.checkout_path, exist_ok=True)
-    outside = tmp_path / "outside.yml"
-    outside.write_text("name: evil\ndependencies: []\n")
-    os.symlink(str(outside), os.path.join(env.checkout_path, "environment.yml"))
 
-    with mock.patch.object(env.build_env, "run"):
-        # Only IOError/ParseError are handled, so this fails the build rather
-        # than being quietly followed — same as upstream.
-        with pytest.raises(SymlinkOutsideBasePath):
-            env._append_core_requirements()
+    calls = []
 
-    assert outside.read_text() == "name: evil\ndependencies: []\n"
+    def fake_run(*cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        result = mock.MagicMock(failed=False, error="")
+        if cmd[0] == binaries.CAT:  # the read
+            result.output = "name: test\ndependencies:\n  - numpy\n"
+        else:  # the write
+            result.output = ""
+        return result
+
+    with mock.patch.object(env.build_env, "run", side_effect=fake_run):
+        env._append_core_requirements()
+
+    # Existence check: unrecorded ``test -e environment.yml`` in the container.
+    test_cmd, test_kwargs = calls[0]
+    assert test_kwargs["record"] is False
+    assert test_cmd == (binaries.TEST, "-e", "environment.yml")
+
+    # Read: unrecorded ``cat -- environment.yml``, escaped by the machinery.
+    read_cmd, read_kwargs = calls[1]
+    assert read_kwargs["record"] is False
+    assert read_cmd == (binaries.CAT, "--", "environment.yml")
+
+    # Write: unrecorded raw shell expr; path escaped, contents carried as base64.
+    write_cmd, write_kwargs = calls[2]
+    assert write_kwargs["record"] is False
+    assert write_kwargs["escape_command"] is False
+    script = write_cmd[0]
+    assert script.endswith("> environment.yml")
+    assert f"{binaries.BASE64} -d" in script
+    payload = re.search(rf"{re.escape(binaries.PRINTF)} %s (\S+) \| ", script).group(1)
+    merged = yaml.safe_load(base64.b64decode(payload))
+    assert "sphinx" in str(merged["dependencies"])

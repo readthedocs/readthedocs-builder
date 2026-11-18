@@ -14,6 +14,7 @@ from unittest import mock
 
 import pytest
 from conftest import make_director
+import subprocess
 
 from builder import binaries
 from builder.constants import GENERIC
@@ -945,14 +946,31 @@ def test_install_build_tools_cache_hit_extracts_tarball(docroot):
 # ---------------------------------------------------------------------------
 
 
+def _host_read_file(path, *, cwd=None, user=None):
+    """
+    Stand-in for ``build_environment.read_file`` (a ``MagicMock`` in tests).
+
+    Reads via a host subprocess and returns text (``read_file`` decodes its
+    output); the test docroot stands in for the mount shared with the container.
+    """
+    proc = subprocess.run(
+        [binaries.CAT, "--", path], cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    )
+    if proc.returncode != 0:
+        raise OSError(proc.stderr.decode("utf-8", "replace").strip() or f"could not read {path}")
+    return proc.stdout.decode("utf-8", "replace")
+
+
 def test_store_build_yaml_noop_when_absent(docroot):
     director = make_director(SPHINX)
+    director.build_environment.read_file = _host_read_file
     director.store_readthedocs_build_yaml()
     assert director.data.version.build_data is None
 
 
 def test_store_build_yaml_loads_the_file(docroot):
     director = make_director(SPHINX)
+    director.build_environment.read_file = _host_read_file
     artifact_dir = director.data.project.artifact_path(version="latest", type_="html")
     os.makedirs(artifact_dir, exist_ok=True)
     with open(os.path.join(artifact_dir, "readthedocs-build.yaml"), "w") as fh:
@@ -1129,6 +1147,7 @@ def test_install_build_tools_resolves_ubuntu_lts_latest(docroot):
 
 def test_store_build_yaml_ignores_malformed_yaml(docroot):
     director = make_director(SPHINX)
+    director.build_environment.read_file = _host_read_file
     artifact_dir = director.data.project.artifact_path(version="latest", type_="html")
     os.makedirs(artifact_dir, exist_ok=True)
     with open(os.path.join(artifact_dir, "readthedocs-build.yaml"), "w") as fh:
@@ -1241,3 +1260,48 @@ def test_extract_artifacts_fails_the_build_on_a_corrupt_zip(docroot):
         director.extract_artifacts()
 
     assert excinfo.value.message_id == BuildUserError.BUILD_ARTIFACTS_ZIP_INVALID
+
+
+def test_kill_build_container_kills_via_the_shared_client(docroot):
+    # The director already holds the worker's Docker client and the container
+    # name (the same ones every ``docker exec`` uses), so it kills the
+    # container itself -- nothing needs to be passed in.
+    director = make_director(SPHINX)
+    director.data.docker_client = mock.MagicMock()
+    director.data.container_name = "build-1"
+
+    director.kill_build_container()
+
+    director.data.docker_client.kill.assert_called_once_with("build-1")
+
+
+def test_kill_build_container_is_a_noop_without_a_container(docroot):
+    # The local environment used in tests has no container.
+    director = make_director(SPHINX)
+    director.data.docker_client = None
+    director.data.container_name = None
+
+    director.kill_build_container()  # does not raise
+
+
+def test_kill_build_container_ignores_an_already_gone_container(docroot):
+    from docker.errors import NotFound
+
+    director = make_director(SPHINX)
+    director.data.docker_client = mock.MagicMock()
+    director.data.docker_client.kill.side_effect = NotFound("gone")
+    director.data.container_name = "build-1"
+
+    director.kill_build_container()  # already dead, swallowed
+
+
+def test_kill_build_container_fails_closed_on_other_errors(docroot):
+    # If we can't confirm the container is dead, the build must fail rather
+    # than go on to touch the checkout from the host.
+    director = make_director(SPHINX)
+    director.data.docker_client = mock.MagicMock()
+    director.data.docker_client.kill.side_effect = RuntimeError("daemon unreachable")
+    director.data.container_name = "build-1"
+
+    with pytest.raises(BuildAppError):
+        director.kill_build_container()

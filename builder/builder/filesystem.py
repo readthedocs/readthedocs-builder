@@ -3,17 +3,22 @@ Filesystem helpers with path-containment and symlink checks.
 
 Ported from ``readthedocs.core.utils.filesystem``. Replaces
 ``django.core.exceptions.SuspiciousFileOperation`` with a plain
-``PermissionError``; everything else is a faithful port. Used by:
+``PermissionError``; everything else is a faithful port.
 
-- :class:`builder.director.BuildDirector` (``store_readthedocs_build_yaml``)
-- :class:`builder.python_envs.Conda` (read/write user's environment.yml)
-- :class:`builder.vcs.Backend` (replaces the inlined _safe_rmtree)
+.. danger::
 
-Every path they guard is inside the user's checkout,
-which the user's own build commands can
-write — including symlinks. The runner reads and writes that tree from
-the *host*, so a symlink escaping the docroot resolves against the
-instance's real filesystem rather than a disposable container's.
+   These helpers touch the checkout **from the host** and are
+   **not TOCTOU-safe**: a build command can swap a path for a symlink between
+   the check and the real ``open`` / ``rmtree`` and escape the docroot, crossing
+   the container → host boundary.
+
+   **Never** use them on the checkout while the user's build commands can be
+   running -- use :meth:`builder.environments.BuildEnvironment.read_file` /
+   :meth:`~builder.environments.BuildEnvironment.write_file`, which run inside
+   the container. The only sound host-side uses run when no user code can:
+   parsing the config before the build (:func:`safe_open`) and clearing the
+   checkout before the clone or after the container is gone
+   (:func:`safe_rmtree`).
 
 Written for GHSA-368m-86q9-m99w; keep them.
 """
@@ -76,6 +81,13 @@ def safe_open(
     Files over ``max_size_bytes`` raise :class:`BuildUserError`.
 
     Extra ``*args`` and ``**kwargs`` are forwarded to ``Path.open``.
+
+    .. danger::
+
+       Host-side and not TOCTOU-safe (see the module docstring). **Never** use
+       it on the checkout while the user's build commands can run; read through
+       the container with :meth:`builder.environments.BuildEnvironment.read_file`
+       instead.
     """
     if allow_symlinks and not base_path:
         raise ValueError("base_path must be given if symlinks are allowed.")
@@ -116,6 +128,13 @@ def safe_rmtree(path, *args, **kwargs):
 
     Returns ``None`` if ``path`` is a symlink (logged); otherwise asserts the
     path is under DOCROOT and forwards to :func:`shutil.rmtree`.
+
+    .. danger::
+
+       Host-side and not TOCTOU-safe, like :func:`safe_open`. **Never** use it
+       while the user's build commands can run; only clear the checkout before
+       the clone or after the container is gone. To delete paths mid-build, run
+       ``rm`` in the container via the build environment.
     """
     path = Path(path)
     if path.is_symlink():

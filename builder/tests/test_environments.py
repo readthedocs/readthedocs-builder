@@ -640,7 +640,7 @@ def test_every_variable_our_commands_use_survives_escaping():
         assert f"${variable}" in command.get_wrapped_command()
         assert f"\\${variable}" not in command.get_wrapped_command(), (
             f"${variable} is used in a command but missing from "
-            "DockerBuildCommand._escape_command's allowlist"
+            "BuildCommand._escape_command's allowlist"
         )
 
 

@@ -17,6 +17,8 @@ from typing import Any
 from typing import Callable
 
 import structlog
+import yaml
+from docker.errors import NotFound as DockerNotFoundError
 
 from builder import binaries
 from builder import settings
@@ -34,7 +36,6 @@ from builder.exceptions import BuildAppError
 from builder.exceptions import BuildCancelled
 from builder.exceptions import BuildUserError
 from builder.exceptions import RepositoryError
-from builder.filesystem import safe_open
 from builder.loader import get_builder_class
 from builder.python_envs import Conda
 from builder.python_envs import UvEnv
@@ -185,6 +186,29 @@ class BuildDirector:
         # The ssh-agent died with the clone container; ``create_build_environment``
         # starts a new one in the build container.
         self.ssh_agent_env = {}
+
+    def kill_build_container(self):
+        """
+        Kill the build container once the user's build commands are done.
+
+        Called before the host-side artifact upload. While the container is
+        alive, a process the build backgrounded can swap a checkout path for a
+        symlink between a host-side check and its use (TOCTOU) -- and the
+        upload must run on the host, since it holds the storage credentials.
+        Killing the container first leaves nothing able to race it.
+        """
+        if not self.data.docker_client or not self.data.container_name:
+            return
+
+        try:
+            self.data.docker_client.kill(self.data.container_name)
+        except DockerNotFoundError:
+            # Already gone; its processes can't race the upload either.
+            pass
+        except Exception as exc:
+            # Fail closed: if we can't confirm the container is dead, don't go
+            # on to touch the checkout from the host.
+            raise BuildAppError(BuildAppError.GENERIC_WITH_BUILD_ID) from exc
 
     def create_build_environment(self):
         """Build the post-config :class:`BuildEnvironment` for build commands."""
@@ -882,10 +906,10 @@ class BuildDirector:
             return
 
         try:
-            import yaml
-
-            with safe_open(yaml_path, "r") as f:
-                data = yaml.safe_load(f)
+            # Read from inside the container to avoid racing the user's build
+            # commands, which can mutate the checkout while it runs.
+            content = self.build_environment.read_file(yaml_path)
+            data = yaml.safe_load(content)
         except Exception:
             # Mirror upstream: skip silently for now until the schema is finalized.
             return
