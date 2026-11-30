@@ -209,7 +209,11 @@ class BaseRClone:
         :params source: Local path to the source directory.
         :params destination: Remote path to the destination directory.
         """
-        return self.execute("sync", args=[source, self.get_target(destination)])
+        options = [
+            # One recursive listing instead of one request per directory.
+            "--fast-list",
+        ]
+        return self.execute("sync", args=[source, self.get_target(destination)], options=options)
 
 
 class RCloneS3Remote(BaseRClone):
