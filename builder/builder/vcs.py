@@ -85,8 +85,8 @@ class Backend:
 
     def check_working_dir(self) -> None:
         if not os.path.exists(self.working_dir):
-            # Create the dir through the build environment so it's wrapped in
-            # ``runuser`` and owned by the build user.
+            # Create the dir through the build environment so it's created
+            # inside the container and owned by the build user.
             # ``cwd="/"`` is just a guaranteed-existing directory to spawn from (the path is absolute).
             self.environment.run(
                 binaries.MKDIR,
@@ -238,6 +238,11 @@ class Backend:
         if ssh_url.startswith("http"):
             parsed = urlparse(ssh_url)
             ssh_url = f"git@{parsed.netloc}:{parsed.path.lstrip('/')}"
+
+        # GitCode accepts ``git push --dry-run`` with read-only keys,
+        # so the check below would always report write access.
+        if ssh_url.startswith(("git@gitcode.com:", "ssh://git@gitcode.com/")):
+            return False
 
         try:
             self.run(binaries.CONTAINER_GIT, "remote", "add", remote_name, ssh_url, record=False)

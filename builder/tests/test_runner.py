@@ -62,6 +62,32 @@ def test_run_checks_the_old_output_directory(docroot):
     runner.director.check_old_output_directory.assert_called_once()
 
 
+def test_run_kills_the_container_before_the_host_side_upload(docroot):
+    runner = _make_runner(
+        {
+            "build": {"os": "ubuntu-22.04", "tools": {"python": "3"}},
+            "sphinx": {"configuration": "conf.py"},
+        }
+    )
+
+    manager = mock.Mock()
+    manager.attach_mock(runner.director.check_old_output_directory, "check_old")
+    manager.attach_mock(runner.director.kill_build_container, "kill")
+    manager.attach_mock(runner._validate_artifacts, "validate")
+    manager.attach_mock(runner._upload_artifacts, "upload")
+
+    runner.run()
+
+    runner.director.kill_build_container.assert_called_once()
+    order = [call[0] for call in manager.mock_calls]
+    assert (
+        order.index("check_old")
+        < order.index("kill")
+        < order.index("validate")
+        < order.index("upload")
+    )
+
+
 def test_run_refuses_to_build_a_disabled_project(docroot):
     runner = _make_runner(
         {

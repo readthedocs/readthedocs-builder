@@ -126,7 +126,11 @@ def test_sync_targets_the_remote():
     remote = make_s3()
     with mock.patch.object(remote, "execute") as execute:
         remote.sync("/local/src", "prefix/dir")
-    execute.assert_called_once_with("sync", args=["/local/src", ":s3:media-bucket/prefix/dir"])
+    execute.assert_called_once_with(
+        "sync",
+        args=["/local/src", ":s3:media-bucket/prefix/dir"],
+        options=["--fast-list"],
+    )
 
 
 # ---------------------------------------------------------------------------

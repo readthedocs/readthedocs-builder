@@ -8,9 +8,7 @@ all intentional:
   stubbed rather than exercising a real bucket.
 """
 
-import gzip
 import io
-import tarfile
 from unittest import mock
 
 import botocore.exceptions
@@ -22,7 +20,6 @@ from builder.storage import BuildMediaStorage
 from builder.storage import BuildToolsStorage
 from builder.storage import BuildUploadsStorage
 from builder.storage import StorageType
-from builder.storage import extract_tarball_to
 from builder.storage import get_storage
 
 
@@ -256,52 +253,6 @@ def test_get_storage_wraps_credential_errors():
     with pytest.raises(BuildAppError) as excinfo:
         get_storage(build_id=42, api_client=api_client, storage_type=StorageType.build_media)
     assert excinfo.value.message_id == BuildAppError.GENERIC_WITH_BUILD_ID
-
-
-# ---------------------------------------------------------------------------
-# extract_tarball_to
-# ---------------------------------------------------------------------------
-
-
-def test_extract_tarball_to(tmp_path):
-    # Build a small gzipped tarball in memory.
-    buf = io.BytesIO()
-    raw = io.BytesIO()
-    with tarfile.open(fileobj=raw, mode="w") as tar:
-        data = b"print('hi')\n"
-        info = tarfile.TarInfo(name="tool/bin/script.py")
-        info.size = len(data)
-        tar.addfile(info, io.BytesIO(data))
-    buf.write(gzip.compress(raw.getvalue()))
-    buf.seek(0)
-
-    extract_path = tmp_path / "extracted"
-    extract_tarball_to(buf, str(extract_path))
-
-    assert (extract_path / "tool/bin/script.py").read_bytes() == b"print('hi')\n"
-
-
-def test_extract_tarball_to_allows_absolute_symlinks(tmp_path):
-    # miniforge/conda cache tarballs contain absolute-path symlinks (e.g.
-    # ``miniforge3-*/_conda``). Python 3.14's default ``data`` extract filter
-    # rejects those with ``AbsoluteLinkError``; extraction must use
-    # ``filter="fully_trusted"`` or every cache-hit conda tool install breaks.
-    buf = io.BytesIO()
-    raw = io.BytesIO()
-    with tarfile.open(fileobj=raw, mode="w") as tar:
-        info = tarfile.TarInfo(name="tool/_conda")
-        info.type = tarfile.SYMTYPE
-        info.linkname = "/opt/conda/bin/conda"  # absolute target
-        tar.addfile(info)
-    buf.write(gzip.compress(raw.getvalue()))
-    buf.seek(0)
-
-    extract_path = tmp_path / "extracted"
-    extract_tarball_to(buf, str(extract_path))  # must not raise AbsoluteLinkError
-
-    link = extract_path / "tool" / "_conda"
-    assert link.is_symlink()
-    assert link.readlink().as_posix() == "/opt/conda/bin/conda"
 
 
 # ---------------------------------------------------------------------------

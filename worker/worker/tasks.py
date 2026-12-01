@@ -340,8 +340,13 @@ def run_build(self, *, build_pk, build_api_key, environment, no_self_terminate=F
             log.warning("Task soft time limit exceeded.")
             _fail_build(api_client, build_pk, PreContainerFailure(BuildUserError.BUILD_TIME_OUT))
         finally:
-            # The container outlives the runner by design — nothing else reads it,
-            # and leaving it behind would strand the instance's memory budget.
+            # Always remove the container. A successful build already kills it
+            # before the host-side upload (``kill_build_container``, see the
+            # runner's TOCTOU note), so here that's just removing an exited
+            # container; on an early failure or cancellation it's still running
+            # and this both kills and removes it. ``stop_container`` is a no-op
+            # if it's already gone. Leaving one behind would strand the
+            # instance's memory budget.
             stop_container(docker_client, build_pk)
 
 

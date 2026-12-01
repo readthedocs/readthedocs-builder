@@ -9,8 +9,9 @@ builder. State that needs to flow between methods lives on a
 minus Celery.
 """
 
-import datetime
 import os
+import shutil
+import tempfile
 from dataclasses import dataclass
 from dataclasses import field
 from pathlib import Path
@@ -18,6 +19,8 @@ from typing import Any
 from typing import Callable
 
 import structlog
+import yaml
+from docker.errors import NotFound as DockerNotFoundError
 
 from builder import binaries
 from builder import settings
@@ -30,13 +33,11 @@ from builder.config.find import find_one
 from builder.constants import BUILD_COMMANDS_OUTPUT_PATH_HTML
 from builder.constants import EXTERNAL
 from builder.constants import GENERIC
-from builder.constants import MESSAGE_PROJECT_SSH_KEY_WITH_WRITE_ACCESS
 from builder.environments import DockerBuildEnvironment
 from builder.exceptions import BuildAppError
 from builder.exceptions import BuildCancelled
 from builder.exceptions import BuildUserError
 from builder.exceptions import RepositoryError
-from builder.filesystem import safe_open
 from builder.loader import get_builder_class
 from builder.python_envs import Conda
 from builder.python_envs import UvEnv
@@ -112,8 +113,8 @@ class BuildDirector:
         4. Read the config file, fail on legacy/invalid forms.
         5. Update submodules per the config.
         """
-        # Create the checkout dir through the build environment so it's wrapped
-        # in ``runuser`` and owned by the build user.
+        # Create the checkout dir through the build environment so it's created
+        # inside the container and owned by the build user.
         if not os.path.exists(self.data.project.doc_path):
             self.vcs_environment.run(
                 binaries.MKDIR,
@@ -187,6 +188,29 @@ class BuildDirector:
         # The ssh-agent died with the clone container; ``create_build_environment``
         # starts a new one in the build container.
         self.ssh_agent_env = {}
+
+    def kill_build_container(self):
+        """
+        Kill the build container once the user's build commands are done.
+
+        Called before the host-side artifact upload. While the container is
+        alive, a process the build backgrounded can swap a checkout path for a
+        symlink between a host-side check and its use (TOCTOU) -- and the
+        upload must run on the host, since it holds the storage credentials.
+        Killing the container first leaves nothing able to race it.
+        """
+        if not self.data.docker_client or not self.data.container_name:
+            return
+
+        try:
+            self.data.docker_client.kill(self.data.container_name)
+        except DockerNotFoundError:
+            # Already gone; its processes can't race the upload either.
+            pass
+        except Exception as exc:
+            # Fail closed: if we can't confirm the container is dead, don't go
+            # on to touch the checkout from the host.
+            raise BuildAppError(BuildAppError.GENERIC_WITH_BUILD_ID) from exc
 
     def create_build_environment(self):
         """Build the post-config :class:`BuildEnvironment` for build commands."""
@@ -270,31 +294,16 @@ class BuildDirector:
 
         # Business-only: enforce SSH-key-write-access policy. Only matters
         # when the runner is configured against a private-repo-capable
-        # instance; the brownouts have already passed (date >= 2025-12-01),
-        # so this is now a hard failure when the flag is set.
-        #
-        # TODO: remove the brownout check completely.
-        has_ssh_key_with_write_access = False
+        # instance. Building with an SSH key that has write access is a
+        # hard failure.
         if self.data.allow_private_repos:
             has_ssh_key_with_write_access = self.vcs_repository.has_ssh_key_with_write_access()
             if has_ssh_key_with_write_access != self.data.project.has_ssh_key_with_write_access:
                 self.data.api_client.project(self.data.project.pk).patch(
                     {"has_ssh_key_with_write_access": has_ssh_key_with_write_access}
                 )
-
-            now = datetime.datetime.now(tz=datetime.timezone.utc)
-            hard_failure = now >= datetime.datetime(
-                2025, 12, 1, 0, 0, 0, tzinfo=datetime.timezone.utc
-            )
             if has_ssh_key_with_write_access:
-                if hard_failure and settings.RTD_ENFORCE_BROWNOUTS_FOR_DEPRECATIONS:
-                    raise BuildUserError(BuildUserError.SSH_KEY_WITH_WRITE_ACCESS)
-                else:
-                    self.attach_notification(
-                        attached_to=f"project/{self.data.project.pk}",
-                        message_id=MESSAGE_PROJECT_SSH_KEY_WITH_WRITE_ACCESS,
-                        dismissable=True,
-                    )
+                raise BuildUserError(BuildUserError.SSH_KEY_WITH_WRITE_ACCESS)
 
         # When building "latest" without an explicit default_branch, capture
         # the remote's HEAD branch so the API gets updated post-build.
@@ -348,13 +357,6 @@ class BuildDirector:
         self.data.build["readthedocs_yaml_path"] = custom_config_file
 
         self.vcs_repository.update_submodules(self.data.config)
-
-        # Block ``post_checkout`` jobs when the SSH key has write access —
-        # otherwise a malicious config could push back to the repo.
-        if has_ssh_key_with_write_access and get_dotted_attribute(
-            self.data.config, "build.jobs.post_checkout", None
-        ):
-            raise BuildUserError(BuildUserError.SSH_KEY_WITH_WRITE_ACCESS)
 
     # ----- System dependencies (build.apt_packages) -----
 
@@ -475,8 +477,8 @@ class BuildDirector:
 
         User commands are intentionally not escaped, are run from the
         repository checkout, and inherit the same env vars as built-in
-        commands. The ``runuser`` privilege drop in BuildEnvironment keeps
-        them out of root.
+        commands. They run in the build container as ``RTD_DOCKER_USER``,
+        not root.
         """
         commands = get_dotted_attribute(self.data.config, f"build.jobs.{job}", None)
         if not commands:
@@ -601,37 +603,47 @@ class BuildDirector:
             tool_version_cached = build_tools_storage.exists(tool_path)
 
             if tool_version_cached:
-                from builder.storage import extract_tarball_to
-
-                remote_fd = build_tools_storage.open(tool_path, mode="rb")
-                # Extract on the shared volume between host and container; the
-                # path layout matches asdf's ``installs/<tool>/<version>``.
-                extract_path = os.path.join(self.data.project.doc_path, "tools")
-                extract_tarball_to(remote_fd, extract_path)
-
-                # ``extract_tarball_to`` unpacks in the (root) runner, so the
-                # tree is root-owned. Hand it to the build user before the
-                # docs-user ``mv`` (and later asdf/pip writes) can touch it.
-                self.build_environment.run(
-                    binaries.CHOWN,
-                    "--recursive",
-                    f"{settings.RTD_DOCKER_USER}:{settings.RTD_DOCKER_USER}",
-                    extract_path,
-                    user="root",
-                    record=False,
+                # SECURITY: the project's path is shared with the build container,
+                # where user code has already run, so it may contain symlinks
+                # pointing to arbitrary paths on the host. We never extract the
+                # archive from the host; instead we write it to a new file with a
+                # random name, so it never follows or reuses an existing path,
+                # and extract it from inside the container as the build user.
+                fd, tarball_path = tempfile.mkstemp(
+                    dir=self.data.project.doc_path,
+                    prefix="tool-",
+                    suffix=".tar.gz",
                 )
+                try:
+                    # ``mkstemp`` creates the file as ``0600`` owned by the runner's
+                    # user. In production that's ``docs`` (same uid as the container
+                    # user), so this isn't needed there; in the dev compose setup the
+                    # runner is root, and the container's ``docs`` user couldn't
+                    # read the file otherwise.
+                    # TODO: remove once both runner and container are always the same uid/gid.
+                    os.fchmod(fd, 0o644)
+                    with (
+                        os.fdopen(fd, "wb") as local_fd,
+                        build_tools_storage.open(tool_path, mode="rb") as remote_fd,
+                    ):
+                        shutil.copyfileobj(remote_fd, local_fd)
 
-                # Move the extracted ``<full_version>`` directory into asdf's
-                # canonical install location.
-                cmd = [
-                    binaries.MV,
-                    f"{extract_path}/{full_version}",
-                    os.path.join(
-                        settings.RTD_DOCKER_WORKDIR,
-                        f".asdf/installs/{tool}/{full_version}",
-                    ),
-                ]
-                self.build_environment.run(*cmd, record=False)
+                    # The archive contains a ``<full_version>/`` directory at its
+                    # root, matching asdf's ``installs/<tool>/<version>`` layout.
+                    cmd = [
+                        binaries.TAR,
+                        "-xzf",
+                        tarball_path,
+                        "-C",
+                        os.path.join(
+                            settings.RTD_DOCKER_WORKDIR,
+                            f".asdf/installs/{tool}",
+                        ),
+                    ]
+                    self.build_environment.run(*cmd, record=False)
+                finally:
+                    # ``unlink`` doesn't follow symlinks.
+                    Path(tarball_path).unlink(missing_ok=True)
             else:
                 log.debug(
                     "Cached version for tool not found.",
@@ -725,18 +737,18 @@ class BuildDirector:
         and the build environment. The key never touches disk:
         it is piped to ``ssh-add`` from an environment variable.
 
-        No-op for public/HTTPS repos, or when private repos aren't allowed.
+        Runs whenever private repos are allowed and the project has a deploy
+        key, regardless of the repo URL scheme, so HTTPS repos with SSH
+        submodules or SSH dependencies still work.
+
+        No-op when private repos aren't allowed or the project has no key.
         """
         if not self.data.allow_private_repos:
             return
 
-        repo_url = self.data.project.repo or ""
-        if not (repo_url.startswith("git@") or repo_url.startswith("ssh://")):
-            return
-
         private_key = get_project_ssh_key(self.data.api_client, self.data.project.pk)
         if not private_key:
-            log.warning("SSH repository has no deploy key; skipping ssh-agent setup.")
+            log.warning("Project has no deploy key; skipping ssh-agent setup.")
             return
 
         agent = environment.run(binaries.CONTAINER_SSH_AGENT, "-s", record=False)
@@ -906,10 +918,10 @@ class BuildDirector:
             return
 
         try:
-            import yaml
-
-            with safe_open(yaml_path, "r") as f:
-                data = yaml.safe_load(f)
+            # Read from inside the container to avoid racing the user's build
+            # commands, which can mutate the checkout while it runs.
+            content = self.build_environment.read_file(yaml_path)
+            data = yaml.safe_load(content)
         except Exception:
             # Mirror upstream: skip silently for now until the schema is finalized.
             return

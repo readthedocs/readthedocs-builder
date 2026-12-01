@@ -10,15 +10,16 @@ build container via ``docker exec``, the same way upstream's
 the worker; this module only execs into it by name, which it reads from
 ``build_env.container_name``.
 
-Privilege drop is ``docker exec --user`` — there is no ``runuser``
-wrapping, and no user database lookup, because the user is resolved by
-Docker inside the container rather than by us on the host.
+Each command runs as the user passed to ``docker exec --user``, which
+Docker resolves inside the container, so there's no user database lookup on
+the host.
 
 :class:`BuildEnvironment` / :class:`BuildCommand` run commands as plain
 subprocesses and exist **for tests only** — see the warning on that class.
 Production uses :class:`DockerBuildEnvironment` / :class:`DockerBuildCommand`.
 """
 
+import base64
 import datetime
 import os
 import re
@@ -217,6 +218,33 @@ class BuildCommand(BuildCommandResultMixin):
             return " ".join(self.command)
         return self.command
 
+    bash_escape_re = re.compile(
+        r"([\s\!\"\#\$\&\'\(\)\*\:\;\<\>\?\@\[\\\]\^\`\{\|\}\~])"  # noqa
+    )
+
+    @classmethod
+    def _escape_command(cls, cmd: str) -> str:
+        r"""Escape the command by prefixing suspicious chars with ``\``."""
+        command = cls.bash_escape_re.sub(r"\\\1", cmd)
+
+        # Variables we deliberately want the container's shell to expand, so
+        # they must survive escaping. Ported verbatim from upstream.
+        # Every variable a command of ours actually references. The container's
+        # shell has to expand these, so they must survive escaping — anything
+        # missing here arrives at the command as a literal ``$NAME`` string.
+        # Keep in step with the vars ``BuildDirector.get_rtd_env_vars`` sets.
+        not_escape_variables = (
+            "READTHEDOCS_OUTPUT",
+            "READTHEDOCS_REPOSITORY_PATH",
+            "READTHEDOCS_VIRTUALENV_PATH",
+            "READTHEDOCS_GIT_CLONE_TOKEN",
+            "CONDA_ENVS_PATH",
+            "CONDA_DEFAULT_ENV",
+        )
+        for variable in not_escape_variables:
+            command = command.replace(f"\\${variable}", f"${variable}")
+        return command
+
     def run(self):
         """
         Execute the command as a plain subprocess on this host.
@@ -379,32 +407,6 @@ class DockerBuildCommand(BuildCommand):
     Ported from upstream's class of the same name. The container is already
     running — the worker started it — so this only ever execs into it.
     """
-
-    bash_escape_re = re.compile(
-        r"([\s\!\"\#\$\&\'\(\)\*\:\;\<\>\?\@\[\\\]\^\`\{\|\}\~])"  # noqa
-    )
-
-    def _escape_command(self, cmd: str) -> str:
-        r"""Escape the command by prefixing suspicious chars with ``\``."""
-        command = self.bash_escape_re.sub(r"\\\1", cmd)
-
-        # Variables we deliberately want the container's shell to expand, so
-        # they must survive escaping. Ported verbatim from upstream.
-        # Every variable a command of ours actually references. The container's
-        # shell has to expand these, so they must survive escaping — anything
-        # missing here arrives at the command as a literal ``$NAME`` string.
-        # Keep in step with the vars ``BuildDirector.get_rtd_env_vars`` sets.
-        not_escape_variables = (
-            "READTHEDOCS_OUTPUT",
-            "READTHEDOCS_REPOSITORY_PATH",
-            "READTHEDOCS_VIRTUALENV_PATH",
-            "READTHEDOCS_GIT_CLONE_TOKEN",
-            "CONDA_ENVS_PATH",
-            "CONDA_DEFAULT_ENV",
-        )
-        for variable in not_escape_variables:
-            command = command.replace(f"\\${variable}", f"${variable}")
-        return command
 
     def get_wrapped_command(self) -> str:
         """
@@ -574,6 +576,62 @@ class BuildEnvironment:
         See :meth:`run_command_class` for the full kwarg list.
         """
         return self.run_command_class(self.command_class, cmd, **kwargs)
+
+    def read_file(self, path, *, cwd=None, user=None) -> str:
+        """
+        Read ``path`` from inside the build container and return its contents.
+
+        Reading in the container (rather than opening the file on the host)
+        keeps the I/O from racing the user's build commands, which can mutate
+        the checkout while they run. Goes through :meth:`run` like any other
+        command, but unrecorded, so the returned output is the plain decoded
+        text and is never masked. Raises :class:`OSError` if the file can't be read.
+        """
+        cmd = self.run(
+            binaries.CAT,
+            "--",
+            path,
+            record=False,
+            demux=True,
+            cwd=cwd,
+            user=user,
+        )
+        if cmd.failed:
+            message = (cmd.error or "").strip() or f"could not read {path}"
+            raise OSError(message)
+        return cmd.output or ""
+
+    def write_file(self, path, data, *, cwd=None, user=None) -> None:
+        """
+        Write ``data`` to ``path`` inside the build container, replacing any existing content.
+
+        Like :meth:`read_file`, writing in the container avoids racing the
+        user's build commands. A write needs a pipe and redirect, so it runs as
+        a raw shell expression (``escape_command=False``); the command machinery
+        therefore doesn't escape it for us. The contents ride along as a
+        base64 blob (arbitrary bytes, newlines and all) and the destination path
+        is escaped with the same scheme the machinery uses for every other path,
+        so neither can be parsed as part of the command. Raises :class:`OSError`
+        if the write fails.
+
+        :param data: content to write, as ``str`` or ``bytes``.
+        """
+        if isinstance(data, str):
+            data = data.encode("utf-8")
+        payload = base64.b64encode(data).decode("ascii")
+        redirect_target = self.command_class._escape_command(path)
+        script = f"{binaries.PRINTF} %s {payload} | {binaries.BASE64} -d > {redirect_target}"
+        cmd = self.run(
+            script,
+            escape_command=False,
+            record=False,
+            demux=True,
+            cwd=cwd,
+            user=user,
+        )
+        if cmd.failed:
+            message = (cmd.error or "").strip() or f"could not write {path}"
+            raise OSError(message)
 
     def run_command_class(self, cls, cmd, **kwargs) -> BuildCommand:
         """
