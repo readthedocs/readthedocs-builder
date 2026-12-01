@@ -35,19 +35,16 @@ class BaseMkdocs(BaseBuilder):
 
     def show_conf(self):
         """``cat`` the user's ``mkdocs.yml`` into the build log."""
-        if not os.path.exists(self.config_file):
+        relpath = os.path.relpath(self.config_file, self.project_path)
+
+        # Check existence inside the container rather than on the host.
+        if self.run(binaries.TEST, "-e", relpath, cwd=self.project_path, record=False).failed:
             raise UserFileNotFound(
                 message_id=UserFileNotFound.FILE_NOT_FOUND,
-                format_values={
-                    "filename": os.path.relpath(self.config_file, self.project_path),
-                },
+                format_values={"filename": relpath},
             )
 
-        self.run(
-            binaries.CAT,
-            os.path.relpath(self.config_file, self.project_path),
-            cwd=self.project_path,
-        )
+        self.run(binaries.CAT, relpath, cwd=self.project_path)
 
     def build(self):
         build_command = [
@@ -72,9 +69,8 @@ class BaseMkdocs(BaseBuilder):
     def get_mkdocs_cmd(self):
         """Pick ``uv run mkdocs`` or ``python -m mkdocs`` based on the env."""
         if isinstance(self.python_env, UvEnv):
-            # See ``SphinxBuilder.get_sphinx_cmd``: skip the implicit re-sync and
-            # dev dependency groups. Matches upstream.
-            return ("uv", "run", "--no-sync", "--no-dev", "mkdocs")
+            # See ``SphinxBuilder.get_sphinx_cmd``: skip the implicit re-sync.
+            return ("uv", "run", "--no-sync", "mkdocs")
 
         return (
             self.python_env.venv_bin(filename="python"),

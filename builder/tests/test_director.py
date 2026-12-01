@@ -8,12 +8,14 @@ client — and each decomposed method is asserted independently. See
 ``make_director`` in conftest.
 """
 
+import io
 import os
 from pathlib import Path
 from unittest import mock
 
 import pytest
 from conftest import make_director
+import subprocess
 
 from builder import binaries
 from builder.constants import GENERIC
@@ -109,11 +111,15 @@ def test_setup_ssh_agent_noop_when_private_repos_disabled(docroot):
     director.vcs_environment.run.assert_not_called()
 
 
-def test_setup_ssh_agent_noop_for_https_repo(docroot, monkeypatch):
-    director = make_director(SPHINX, project={"repo": "https://github.com/rtd/public"}, allow_private_repos=True)
+def test_setup_ssh_agent_runs_for_https_repo_with_key(docroot):
+    # HTTPS repos may still have SSH submodules/dependencies, so the agent
+    # starts whenever private repos are allowed and a key exists.
+    director = make_director(SPHINX, project={"repo": "https://github.com/rtd/private"}, allow_private_repos=True)
+    director.data.api_client.project.return_value.key.get.return_value = {"private_key": "PRIVATE-KEY-CONTENT"}
+    director.vcs_environment.run.return_value.output = _agent_output()
     director.setup_ssh_agent(director.vcs_environment)
-    assert director.ssh_agent_env == {}
-    director.vcs_environment.run.assert_not_called()
+    assert director.ssh_agent_env["SSH_AUTH_SOCK"] == "/tmp/ssh-xyz/agent.42"
+    assert _calls_named(director, binaries.CONTAINER_SSH_AGENT)
 
 
 def test_setup_ssh_agent_skips_when_project_has_no_key(docroot, monkeypatch):
@@ -897,43 +903,86 @@ def test_install_build_tools_cache_miss_bootstraps_virtualenv(docroot):
     assert any(a[:4] == ("python", "-mpip", "install", "-U") for a in argvs)
 
 
+def _cached_tools_storage(data=b"tarball"):
+    storage = mock.MagicMock()
+    storage.exists.return_value = True
+    storage.open.side_effect = lambda *args, **kwargs: io.BytesIO(data)
+    return storage
+
+
 def test_install_build_tools_cache_hit_skips_virtualenv_bootstrap(docroot):
     # Cached tarballs already ship virtualenv + setuptools, so we must not
     # reinstall them — this is what upstream does and what ``build.commands``
     # builds rely on to keep their environment untouched.
     director = make_director(SPHINX)
-    storage = mock.MagicMock()
-    storage.exists.return_value = True
-    storage.open.return_value = mock.MagicMock()
-    with mock.patch("builder.storage.get_storage", return_value=storage), mock.patch(
-        "builder.storage.extract_tarball_to"
-    ):
+    os.makedirs(director.data.project.doc_path, exist_ok=True)
+    with mock.patch("builder.storage.get_storage", return_value=_cached_tools_storage()):
         director.install_build_tools()
     argvs = [c.args for c in director.build_environment.run.call_args_list]
     assert not any(a[:2] == ("python", "-mpip") for a in argvs)
 
 
-def test_install_build_tools_cache_hit_extracts_tarball(docroot):
+def test_install_build_tools_cache_hit_extracts_tarball_in_container(docroot):
     director = make_director(SPHINX)
-    storage = mock.MagicMock()
-    storage.exists.return_value = True
-    storage.open.return_value = mock.MagicMock()
-    with mock.patch("builder.storage.get_storage", return_value=storage), mock.patch(
-        "builder.storage.extract_tarball_to"
-    ) as extract:
+    doc_path = director.data.project.doc_path
+    os.makedirs(doc_path, exist_ok=True)
+
+    seen = {}
+
+    def run(*args, **kwargs):
+        if args and args[0] == binaries.TAR:
+            tarball = Path(args[2])
+            seen["tarball"] = tarball
+            seen["content"] = tarball.read_bytes()
+            seen["mode"] = tarball.stat().st_mode & 0o777
+        return mock.MagicMock()
+
+    director.build_environment.run.side_effect = run
+    with mock.patch("builder.storage.get_storage", return_value=_cached_tools_storage(b"data")):
         director.install_build_tools()
-    extract.assert_called_once()
+
     calls = director.build_environment.run.call_args_list
+    tar_calls = [c for c in calls if c.args and c.args[0] == binaries.TAR]
+    assert tar_calls
+    for call in tar_calls:
+        assert call.args[1] == "-xzf"
+        assert call.args[3] == "-C"
+        assert call.args[4].startswith("/home/docs/.asdf/installs/")
+        # Extraction runs as the unprivileged build user, never as root.
+        assert call.kwargs.get("user") is None
+        assert call.kwargs["record"] is False
+
+    # The tarball is written to a fresh, readable file inside the project's
+    # path, and removed afterwards.
+    assert seen["tarball"].parent == Path(doc_path)
+    assert seen["tarball"].name.startswith("tool-")
+    assert seen["content"] == b"data"
+    assert seen["mode"] == 0o644
+    assert not seen["tarball"].exists()
+
     argvs = [c.args for c in calls]
-    # The root-owned extracted tree is handed to the build user (as root)
-    # before the docs-user ``mv`` can rename out of it.
-    chown_idx = next(i for i, a in enumerate(argvs) if a and a[0] == binaries.CHOWN)
-    mv_idx = next(i for i, a in enumerate(argvs) if a and a[0] == binaries.MV)
-    assert calls[chown_idx].kwargs["user"] == "root"
-    assert "--recursive" in calls[chown_idx].args
-    assert chown_idx < mv_idx
+    # Nothing is extracted on the host nor chowned as root.
+    assert not any(a and a[0] in ("/usr/bin/chown", binaries.MV) for a in argvs)
+    assert not os.path.exists(os.path.join(doc_path, "tools"))
     # asdf install is NOT called on a hit.
     assert not any(a[:2] == ("asdf", "install") for a in argvs)
+
+
+def test_install_build_tools_cache_hit_does_not_follow_symlinks(docroot, tmp_path):
+    # User code in the container can plant symlinks in the project's path
+    # (e.g. the old ``tools`` extraction dir) pointing anywhere on the host.
+    director = make_director(SPHINX)
+    doc_path = director.data.project.doc_path
+    os.makedirs(doc_path, exist_ok=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    os.symlink(outside, os.path.join(doc_path, "tools"))
+
+    with mock.patch("builder.storage.get_storage", return_value=_cached_tools_storage()):
+        director.install_build_tools()
+
+    assert list(outside.iterdir()) == []
+    assert [p.name for p in Path(doc_path).iterdir()] == ["tools"]
 
 
 # ---------------------------------------------------------------------------
@@ -941,14 +990,31 @@ def test_install_build_tools_cache_hit_extracts_tarball(docroot):
 # ---------------------------------------------------------------------------
 
 
+def _host_read_file(path, *, cwd=None, user=None):
+    """
+    Stand-in for ``build_environment.read_file`` (a ``MagicMock`` in tests).
+
+    Reads via a host subprocess and returns text (``read_file`` decodes its
+    output); the test docroot stands in for the mount shared with the container.
+    """
+    proc = subprocess.run(
+        [binaries.CAT, "--", path], cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    )
+    if proc.returncode != 0:
+        raise OSError(proc.stderr.decode("utf-8", "replace").strip() or f"could not read {path}")
+    return proc.stdout.decode("utf-8", "replace")
+
+
 def test_store_build_yaml_noop_when_absent(docroot):
     director = make_director(SPHINX)
+    director.build_environment.read_file = _host_read_file
     director.store_readthedocs_build_yaml()
     assert director.data.version.build_data is None
 
 
 def test_store_build_yaml_loads_the_file(docroot):
     director = make_director(SPHINX)
+    director.build_environment.read_file = _host_read_file
     artifact_dir = director.data.project.artifact_path(version="latest", type_="html")
     os.makedirs(artifact_dir, exist_ok=True)
     with open(os.path.join(artifact_dir, "readthedocs-build.yaml"), "w") as fh:
@@ -976,8 +1042,7 @@ def test_attach_notification_posts_to_the_api(docroot):
 # ---------------------------------------------------------------------------
 
 
-def test_checkout_ssh_key_write_access_is_a_hard_failure(docroot, monkeypatch):
-    monkeypatch.setattr("builder.settings.RTD_ENFORCE_BROWNOUTS_FOR_DEPRECATIONS", True)
+def test_checkout_ssh_key_write_access_is_a_hard_failure(docroot):
     director = make_director(SPHINX, allow_private_repos=True)
     _prime_checkout(director, docroot)
     director.vcs_repository.has_ssh_key_with_write_access.return_value = True
@@ -989,39 +1054,18 @@ def test_checkout_ssh_key_write_access_is_a_hard_failure(docroot, monkeypatch):
     director.data.api_client.project(director.data.project.pk).patch.assert_called()
 
 
-def test_checkout_ssh_key_write_access_attaches_notification(docroot, monkeypatch):
-    monkeypatch.setattr("builder.settings.RTD_ENFORCE_BROWNOUTS_FOR_DEPRECATIONS", False)
+def test_checkout_ssh_key_without_write_access_succeeds(docroot):
     director = make_director(SPHINX, allow_private_repos=True)
     _prime_checkout(director, docroot)
-    director.vcs_repository.has_ssh_key_with_write_access.return_value = True
+    director.vcs_repository.has_ssh_key_with_write_access.return_value = False
 
-    with mock.patch.object(director, "attach_notification") as notify:
-        director.checkout()
-    notify.assert_called_once()
-
-
-def test_checkout_blocks_post_checkout_with_ssh_write_access(docroot, monkeypatch):
-    monkeypatch.setattr("builder.settings.RTD_ENFORCE_BROWNOUTS_FOR_DEPRECATIONS", False)
-    director = make_director(SPHINX, allow_private_repos=True)
-    _prime_checkout(
-        director,
-        docroot,
-        config_yaml=(
-            "version: 2\nbuild:\n  os: ubuntu-22.04\n  tools:\n    python: '3'\n"
-            "  jobs:\n    post_checkout:\n      - echo hi\nsphinx:\n  configuration: conf.py\n"
-        ),
-    )
-    director.vcs_repository.has_ssh_key_with_write_access.return_value = True
-
-    with mock.patch.object(director, "attach_notification"):
-        with pytest.raises(BuildUserError) as excinfo:
-            director.checkout()
-    # A post_checkout job + write access could push to the repo -> blocked.
-    assert excinfo.value.message_id == BuildUserError.SSH_KEY_WITH_WRITE_ACCESS
+    director.checkout()
+    director.vcs_repository.has_ssh_key_with_write_access.assert_called_once()
 
 
 def test_checkout_uses_a_custom_yaml_path(docroot):
     director = make_director(SPHINX, project={"readthedocs_yaml_path": "docs/custom.yaml"}, allow_private_repos=True)
+    director.vcs_repository.has_ssh_key_with_write_access.return_value = False
     checkout = director.data.project.checkout_path(director.data.version.slug)
     os.makedirs(os.path.join(checkout, "docs"), exist_ok=True)
     with open(os.path.join(checkout, "docs/custom.yaml"), "w") as fh:
@@ -1147,6 +1191,7 @@ def test_install_build_tools_resolves_ubuntu_lts_latest(docroot):
 
 def test_store_build_yaml_ignores_malformed_yaml(docroot):
     director = make_director(SPHINX)
+    director.build_environment.read_file = _host_read_file
     artifact_dir = director.data.project.artifact_path(version="latest", type_="html")
     os.makedirs(artifact_dir, exist_ok=True)
     with open(os.path.join(artifact_dir, "readthedocs-build.yaml"), "w") as fh:
@@ -1259,3 +1304,48 @@ def test_extract_artifacts_fails_the_build_on_a_corrupt_zip(docroot):
         director.extract_artifacts()
 
     assert excinfo.value.message_id == BuildUserError.BUILD_ARTIFACTS_ZIP_INVALID
+
+
+def test_kill_build_container_kills_via_the_shared_client(docroot):
+    # The director already holds the worker's Docker client and the container
+    # name (the same ones every ``docker exec`` uses), so it kills the
+    # container itself -- nothing needs to be passed in.
+    director = make_director(SPHINX)
+    director.data.docker_client = mock.MagicMock()
+    director.data.container_name = "build-1"
+
+    director.kill_build_container()
+
+    director.data.docker_client.kill.assert_called_once_with("build-1")
+
+
+def test_kill_build_container_is_a_noop_without_a_container(docroot):
+    # The local environment used in tests has no container.
+    director = make_director(SPHINX)
+    director.data.docker_client = None
+    director.data.container_name = None
+
+    director.kill_build_container()  # does not raise
+
+
+def test_kill_build_container_ignores_an_already_gone_container(docroot):
+    from docker.errors import NotFound
+
+    director = make_director(SPHINX)
+    director.data.docker_client = mock.MagicMock()
+    director.data.docker_client.kill.side_effect = NotFound("gone")
+    director.data.container_name = "build-1"
+
+    director.kill_build_container()  # already dead, swallowed
+
+
+def test_kill_build_container_fails_closed_on_other_errors(docroot):
+    # If we can't confirm the container is dead, the build must fail rather
+    # than go on to touch the checkout from the host.
+    director = make_director(SPHINX)
+    director.data.docker_client = mock.MagicMock()
+    director.data.docker_client.kill.side_effect = RuntimeError("daemon unreachable")
+    director.data.container_name = "build-1"
+
+    with pytest.raises(BuildAppError):
+        director.kill_build_container()

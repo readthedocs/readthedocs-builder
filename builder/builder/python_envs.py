@@ -37,7 +37,7 @@ from builder.config.models import UvInstall
 from builder.constants import GENERIC
 from builder.constants import Feature
 from builder.exceptions import UserFileNotFound
-from builder.filesystem import safe_open
+from builder.filesystem import MAX_FILE_SIZE_BYTES
 
 
 log = structlog.get_logger(__name__)
@@ -329,27 +329,34 @@ class Conda(PythonEnvironment):
         """
         Inject sphinx/mkdocs into the user's ``environment.yml`` before create.
 
+        The read and the write happen inside the build container to avoid
+        racing the user's build commands, which can mutate the checkout while
+        it runs.
+
         Pinning core deps inside the user's file (vs. a separate
         ``conda install`` pass) lets the user's pins win over ours.
         """
-        env_path = os.path.join(self.checkout_path, self.config.conda.environment)
+        env_file = self.config.conda.environment
+
+        # Check existence inside the container rather than on the host.
+        if self.build_env.run(
+            binaries.TEST, "-e", env_file, cwd=self.checkout_path, record=False
+        ).failed:
+            raise UserFileNotFound(
+                message_id=UserFileNotFound.FILE_NOT_FOUND,
+                format_values={"filename": env_file},
+            )
+
         try:
-            # Symlinks are allowed, but only ones resolving inside the
-            # checkout: users legitimately symlink this file within their repo,
-            # and the runner reads it from the host, so one pointing outside
-            # would resolve against the instance's own filesystem.
-            with safe_open(
-                env_path, "r", allow_symlinks=True, base_path=self.checkout_path
-            ) as inputfile:
-                if not inputfile:
-                    raise UserFileNotFound(
-                        message_id=UserFileNotFound.FILE_NOT_FOUND,
-                        format_values={"filename": self.config.conda.environment},
-                    )
-                environment = parse_yaml(inputfile)
-        except IOError:
+            content = self.build_env.read_file(env_file, cwd=self.checkout_path)
+        except OSError:
             log.warning("There was an error while reading Conda environment file.")
             return
+        if len(content.encode("utf-8")) > MAX_FILE_SIZE_BYTES:
+            log.warning("Conda environment file is too large.")
+            return
+        try:
+            environment = parse_yaml(content)
         except ParseError:
             log.warning("There was an error while parsing Conda environment file.")
             return
@@ -371,13 +378,8 @@ class Conda(PythonEnvironment):
         environment.update({"dependencies": dependencies})
 
         try:
-            # Same containment as the read above — this is a *write* into a
-            # path the user controls.
-            with safe_open(
-                env_path, "w", allow_symlinks=True, base_path=self.checkout_path
-            ) as outputfile:
-                yaml.safe_dump(environment, outputfile)
-        except IOError:
+            self.build_env.write_file(env_file, yaml.safe_dump(environment), cwd=self.checkout_path)
+        except OSError:
             log.warning("There was an error while writing the new Conda environment file.")
 
     def _get_core_requirements(self):

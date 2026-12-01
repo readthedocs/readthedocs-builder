@@ -5,7 +5,7 @@ Ported from ``readthedocs.doc_builder.backends.sphinx``. Drops the
 host/container path split (the docroot is mounted at the same path on both
 sides). Commands reference ``$READTHEDOCS_OUTPUT`` /
 ``$READTHEDOCS_VIRTUALENV_PATH`` etc., which the container's shell expands —
-see ``DockerBuildCommand._escape_command``.
+see ``BuildCommand._escape_command``.
 """
 
 import itertools
@@ -76,19 +76,16 @@ class BaseSphinx(BaseBuilder):
         if not self.config_file:
             raise ProjectConfigurationError(ProjectConfigurationError.NOT_FOUND)
 
-        if not os.path.exists(self.config_file):
+        relpath = os.path.relpath(self.config_file, self.project_path)
+
+        # Check existence inside the container rather than on the host.
+        if self.run(binaries.TEST, "-e", relpath, cwd=self.project_path, record=False).failed:
             raise UserFileNotFound(
                 message_id=UserFileNotFound.FILE_NOT_FOUND,
-                format_values={
-                    "filename": os.path.relpath(self.config_file, self.project_path),
-                },
+                format_values={"filename": relpath},
             )
 
-        self.run(
-            binaries.CAT,
-            os.path.relpath(self.config_file, self.project_path),
-            cwd=self.project_path,
-        )
+        self.run(binaries.CAT, relpath, cwd=self.project_path)
 
     def build(self):
         project = self.project
@@ -132,8 +129,7 @@ class BaseSphinx(BaseBuilder):
         if isinstance(self.python_env, UvEnv):
             # ``--no-sync``: the env was already synced by ``python.install``;
             # re-syncing here would reinstall (and fail without a lockfile).
-            # ``--no-dev``: don't pull in dev dependency groups. Matches upstream.
-            return ("uv", "run", "--no-sync", "--no-dev", "sphinx-build")
+            return ("uv", "run", "--no-sync", "sphinx-build")
 
         return (
             self.python_env.venv_bin(filename="python"),

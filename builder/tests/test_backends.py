@@ -41,7 +41,7 @@ from builder.python_envs import Virtualenv
 
 def _fake_run(builder):
     """Patch a builder's ``run`` with a mock returning a successful command."""
-    fake = mock.MagicMock(return_value=mock.MagicMock(successful=True, output=""))
+    fake = mock.MagicMock(return_value=mock.MagicMock(successful=True, failed=False, output=""))
     return mock.patch.object(builder, "run", fake), fake
 
 
@@ -59,7 +59,7 @@ def test_get_sphinx_cmd_uses_uv_run_for_uv_env(docroot):
         },
         env_cls=UvEnv,
     )
-    assert builder.get_sphinx_cmd() == ("uv", "run", "--no-sync", "--no-dev", "sphinx-build")
+    assert builder.get_sphinx_cmd() == ("uv", "run", "--no-sync", "sphinx-build")
 
 
 def test_get_sphinx_cmd_uses_python_module_for_virtualenv(docroot):
@@ -189,21 +189,27 @@ def test_sphinx_dirhtml_uses_dirhtml_builder_in_command(docroot):
 
 def test_sphinx_show_conf_cats_the_config_file(docroot):
     builder = make_builder(HtmlBuilder, config={"sphinx": {"configuration": "conf.py"}})
-    os.makedirs(builder.project_path, exist_ok=True)
-    open(os.path.join(builder.project_path, "conf.py"), "w").close()
 
     patcher, fake = _fake_run(builder)
     with patcher:
         builder.show_conf()
+    # Existence is checked inside the container (``test -e``), then the file is
+    # ``cat``-ed for the build log.
+    assert fake.call_args_list[0][0][0] == binaries.TEST
     assert fake.call_args[0][0] == binaries.CAT
 
 
 def test_sphinx_show_conf_raises_when_the_declared_file_is_missing(docroot):
     builder = make_builder(HtmlBuilder, config={"sphinx": {"configuration": "conf.py"}})
-    os.makedirs(builder.project_path, exist_ok=True)
-    with pytest.raises(UserFileNotFound) as excinfo:
-        builder.show_conf()
+
+    # The in-container existence check reports the file missing.
+    fake = mock.MagicMock(return_value=mock.MagicMock(failed=True))
+    with mock.patch.object(builder, "run", fake):
+        with pytest.raises(UserFileNotFound) as excinfo:
+            builder.show_conf()
     assert excinfo.value.message_id == UserFileNotFound.FILE_NOT_FOUND
+    # The missing file was detected in the container, not via a host stat.
+    assert fake.call_args_list[0][0][0] == binaries.TEST
 
 
 def test_sphinx_without_configuration_reports_missing_conf(docroot):
@@ -326,7 +332,7 @@ def test_get_mkdocs_cmd_uses_uv_run_for_uv_env(docroot):
         },
         env_cls=UvEnv,
     )
-    assert builder.get_mkdocs_cmd() == ("uv", "run", "--no-sync", "--no-dev", "mkdocs")
+    assert builder.get_mkdocs_cmd() == ("uv", "run", "--no-sync", "mkdocs")
 
 
 def test_get_mkdocs_cmd_uses_python_module_for_virtualenv(docroot):
@@ -373,20 +379,23 @@ def test_mkdocs_build_without_fail_on_warning_omits_strict(docroot):
 
 def test_mkdocs_show_conf_raises_when_the_config_is_missing(docroot):
     builder = make_builder(MkdocsHTML, config={"mkdocs": {"configuration": "mkdocs.yml"}})
-    os.makedirs(builder.project_path, exist_ok=True)
-    with pytest.raises(UserFileNotFound) as excinfo:
-        builder.show_conf()
+
+    # The in-container existence check reports the file missing.
+    fake = mock.MagicMock(return_value=mock.MagicMock(failed=True))
+    with mock.patch.object(builder, "run", fake):
+        with pytest.raises(UserFileNotFound) as excinfo:
+            builder.show_conf()
     assert excinfo.value.message_id == UserFileNotFound.FILE_NOT_FOUND
     assert excinfo.value.format_values.get("filename") == "mkdocs.yml"
+    assert fake.call_args_list[0][0][0] == binaries.TEST
 
 
 def test_mkdocs_show_conf_cats_the_config_file(docroot):
     builder = make_builder(MkdocsHTML, config={"mkdocs": {"configuration": "mkdocs.yml"}})
-    os.makedirs(builder.project_path, exist_ok=True)
-    open(os.path.join(builder.project_path, "mkdocs.yml"), "w").close()
     patcher, fake = _fake_run(builder)
     with patcher:
         builder.show_conf()
+    assert fake.call_args_list[0][0][0] == binaries.TEST
     assert fake.call_args[0][0] == binaries.CAT
 
 

@@ -113,6 +113,16 @@ class Runner:
             # Upstream runs this after the build in ``execute()``.
             self.director.check_old_output_directory()
 
+            # The user's build commands are done. Everything from here on
+            # touches the checkout from the host (artifact validation, the
+            # single-file rename, and the ``rclone`` upload), which has to run
+            # on the host because it holds the storage credentials. Kill the
+            # build container first: while it's alive, a process the build
+            # backgrounded could swap an artifact path for a symlink between a
+            # host-side check and its use and make the host follow it out of
+            # the docroot (TOCTOU). Once the container is gone, nothing can.
+            self.director.kill_build_container()
+
             self._set_build_state(BUILD_STATE_UPLOADING)
             valid_artifacts = self._validate_artifacts()
             # Defer cancellation across the storage sync + version update so a

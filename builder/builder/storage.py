@@ -23,8 +23,6 @@ runner never holds long-lived AWS keys.
 """
 
 import io
-import os
-import tarfile
 from enum import StrEnum
 from enum import auto
 from functools import cached_property
@@ -249,23 +247,6 @@ class BuildMediaStorage(_S3StorageBase):
                     Bucket=self._bucket,
                     Delete={"Objects": objects},
                 )
-
-
-def extract_tarball_to(remote_fd, extract_path: str):
-    """
-    Extract a gzipped tarball from ``remote_fd`` into ``extract_path``.
-
-    Convenience wrapper around :mod:`tarfile`, used by the director's tool
-    cache hit path. Creates ``extract_path`` if it doesn't exist.
-    """
-    os.makedirs(extract_path, exist_ok=True)
-    with tarfile.open(fileobj=remote_fd) as tar:
-        # ``filter="fully_trusted"`` is required: the build-tools cache tarballs
-        # are RTD-produced and trusted, and miniforge/conda ones contain
-        # absolute-path symlinks (e.g. ``miniforge3-*/_conda``). Python 3.14's
-        # default ``data`` filter rejects those with ``AbsoluteLinkError``,
-        # which would break every cache-hit conda/mamba tool install.
-        tar.extractall(extract_path, filter="fully_trusted")
 
 
 _STORAGE_BY_TYPE = {
