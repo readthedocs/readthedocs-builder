@@ -8,7 +8,8 @@ import os
 BUILD_MEMORY_LIMIT = os.environ["RTD_BUILDS_MEMORY_LIMIT"]
 
 # Seconds. Applied when ``project.container_time_limit`` is unset.
-BUILD_TIME_LIMIT = 900
+# Set per ASG by its user data (it differs per platform).
+BUILD_TIME_LIMIT = int(os.environ["RTD_BUILDS_TIME_LIMIT"])
 
 # Image for uploaded builds.
 UPLOADED_BUILD_OS = "ubuntu-26.04"

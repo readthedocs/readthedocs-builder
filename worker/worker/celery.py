@@ -15,6 +15,8 @@ Environment variables (all required unless noted):
 - ``RTD_BUILDS_QUEUE`` — the queue this instance consumes (per ASG).
 - ``RTD_BUILDS_MEMORY_LIMIT`` — the build container memory limit when the
   project doesn't set one (per ASG, sized to its instance type).
+- ``RTD_BUILDS_TIME_LIMIT`` — the build time limit in seconds when the project
+  doesn't set one (per ASG; differs per platform).
 - ``RTD_BUILDS_TASK_TIME_LIMIT`` — absolute last-resort task timeout in
   seconds, for a worker hung outside the per-build timeouts. The real ceiling
   is the per-build ``project.container_time_limit``; this is only a backstop.
