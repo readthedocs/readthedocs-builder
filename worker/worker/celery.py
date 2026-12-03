@@ -1,15 +1,20 @@
 """
 Celery app for the build-isolated worker.
 
-Configuration comes entirely from environment variables (baked into the
-AMI at ``/etc/readthedocs-celery-worker.env`` and loaded by the systemd
-unit's ``EnvironmentFile`` directive). No Django, no settings module.
+Configuration comes entirely from environment variables, loaded by the
+systemd unit's ``EnvironmentFile`` directives from two files: one baked into
+the AMI (``/etc/readthedocs-celery-worker.env``) and one written by the ASG's
+user data (``/etc/readthedocs-celery-worker.asg.env``). No Django, no settings
+module.
 
 Environment variables (all required unless noted):
 
 - ``RTD_BROKER_URL`` — the Redis URL the readthedocs.org
   web/celery containers also use. The ``build-isolated`` ASG lives
   in the same VPC as the broker so this is a private address.
+- ``RTD_BUILDS_QUEUE`` — the queue this instance consumes (per ASG).
+- ``RTD_BUILDS_MEMORY_LIMIT`` — the build container memory limit when the
+  project doesn't set one (per ASG, sized to its instance type).
 - ``RTD_BUILDS_TASK_TIME_LIMIT`` — absolute last-resort task timeout in
   seconds, for a worker hung outside the per-build timeouts. The real ceiling
   is the per-build ``project.container_time_limit``; this is only a backstop.

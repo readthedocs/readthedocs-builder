@@ -1,7 +1,11 @@
 """Worker-side constants: per-build resource defaults."""
 
+import os
+
+
 # Applied when ``project.container_mem_limit`` is unset.
-BUILD_MEMORY_LIMIT = "7g"
+# Set per ASG by its user data, sized to the instance type.
+BUILD_MEMORY_LIMIT = os.environ["RTD_BUILDS_MEMORY_LIMIT"]
 
 # Seconds. Applied when ``project.container_time_limit`` is unset.
 BUILD_TIME_LIMIT = 900
@@ -23,9 +27,9 @@ CLONE_BUILD_OS = "ubuntu-lts-latest"
 SYNC_VERSIONS_TASK_NAME = "readthedocs.builds.tasks.sync_versions_task"
 SYNC_VERSIONS_TASK_QUEUE = "web"
 
-# The only queue this worker consumes; must match ``-Q`` in the systemd unit.
-# NOTE: this should eventually be read from an environment variable.
-RUN_BUILD_TASK_QUEUE = "build:isolated"
+# The only queue this worker consumes; set per ASG by its user data.
+# The systemd unit passes the same variable to ``-Q``.
+RUN_BUILD_TASK_QUEUE = os.environ["RTD_BUILDS_QUEUE"]
 
 # The build task this worker runs; must match ``RTD_BUILD_ISOLATED_TASK_NAME``
 # in readthedocs.org settings.
