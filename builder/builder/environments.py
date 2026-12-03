@@ -737,3 +737,27 @@ class DockerBuildEnvironment(BuildEnvironment):
         super().__init__(*args, **kwargs)
         self.container_name = container_name
         self.client = docker_client
+
+    def put_archive(self, path, data) -> None:
+        """
+        Extract the tar archive ``data`` into ``path`` inside the build container.
+
+        Docker unpacks the archive itself (plain or compressed with gzip, bzip2
+        or xz), so nothing is written to the host or to the project's path that
+        is shared with the container. Files keep the owner and mode recorded in
+        the archive, and ``path`` must already exist in the container.
+
+        :param data: the archive, as ``bytes`` or a file-like object.
+        """
+        try:
+            extracted = self.client.put_archive(self.container_name, path, data)
+        except DockerAPIError as exc:
+            raise BuildAppError(
+                BuildAppError.GENERIC_WITH_BUILD_ID,
+                exception_message=f"Error copying archive into the build container: {exc}",
+            ) from exc
+        if not extracted:
+            raise BuildAppError(
+                BuildAppError.GENERIC_WITH_BUILD_ID,
+                exception_message="Error copying archive into the build container.",
+            )

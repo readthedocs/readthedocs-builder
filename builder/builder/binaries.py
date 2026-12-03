@@ -36,6 +36,5 @@ SLEEP = "/usr/bin/sleep"
 ECHO = "/usr/bin/echo"
 PRINTF = "/usr/bin/printf"
 BASE64 = "/usr/bin/base64"
-TAR = "/usr/bin/tar"
 # PATH for super-user execs: system directories only.
 SUPER_USER_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"

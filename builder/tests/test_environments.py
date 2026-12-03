@@ -176,6 +176,31 @@ def test_docker_command_records_an_api_error_as_a_failure():
     assert cmd.output == "Command exited abnormally"
 
 
+def test_put_archive_copies_into_the_container():
+    build_env = make_docker_env()
+    build_env.client = mock.Mock()
+    build_env.client.put_archive.return_value = True
+
+    build_env.put_archive("/home/docs/.asdf/installs/python", b"tarball")
+
+    build_env.client.put_archive.assert_called_once_with(
+        "build-1", "/home/docs/.asdf/installs/python", b"tarball"
+    )
+
+
+@pytest.mark.parametrize(
+    "client_kwargs",
+    [{"side_effect": DockerAPIError("boom")}, {"return_value": False}],
+)
+def test_put_archive_failure_raises(client_kwargs):
+    build_env = make_docker_env()
+    build_env.client = mock.Mock()
+    build_env.client.put_archive.configure_mock(**client_kwargs)
+
+    with pytest.raises(BuildAppError):
+        build_env.put_archive("/home/docs", b"tarball")
+
+
 # ---------------------------------------------------------------------------
 # _truncate_output
 # ---------------------------------------------------------------------------

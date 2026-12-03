@@ -922,67 +922,28 @@ def test_install_build_tools_cache_hit_skips_virtualenv_bootstrap(docroot):
     assert not any(a[:2] == ("python", "-mpip") for a in argvs)
 
 
-def test_install_build_tools_cache_hit_extracts_tarball_in_container(docroot):
+def test_install_build_tools_cache_hit_puts_archive_in_container(docroot):
     director = make_director(SPHINX)
     doc_path = director.data.project.doc_path
     os.makedirs(doc_path, exist_ok=True)
 
-    seen = {}
-
-    def run(*args, **kwargs):
-        if args and args[0] == binaries.TAR:
-            tarball = Path(args[2])
-            seen["tarball"] = tarball
-            seen["content"] = tarball.read_bytes()
-            seen["mode"] = tarball.stat().st_mode & 0o777
-        return mock.MagicMock()
-
-    director.build_environment.run.side_effect = run
+    seen = []
+    director.build_environment.put_archive.side_effect = lambda path, data: seen.append(
+        (path, data.read())
+    )
     with mock.patch("builder.storage.get_storage", return_value=_cached_tools_storage(b"data")):
         director.install_build_tools()
 
-    calls = director.build_environment.run.call_args_list
-    tar_calls = [c for c in calls if c.args and c.args[0] == binaries.TAR]
-    assert tar_calls
-    for call in tar_calls:
-        assert call.args[1] == "-xzf"
-        assert call.args[3] == "-C"
-        assert call.args[4].startswith("/home/docs/.asdf/installs/")
-        # Extraction runs as the unprivileged build user, never as root.
-        assert call.kwargs.get("user") is None
-        assert call.kwargs["record"] is False
+    # Docker extracts the tarball straight into the tool's asdf directory.
+    assert seen == [("/home/docs/.asdf/installs/python", b"data")]
 
-    # The tarball is written to a fresh, readable file inside the project's
-    # path, and removed afterwards.
-    assert seen["tarball"].parent == Path(doc_path)
-    assert seen["tarball"].name.startswith("tool-")
-    assert seen["content"] == b"data"
-    assert seen["mode"] == 0o644
-    assert not seen["tarball"].exists()
+    # Nothing is written to the project's path, which is shared with the container.
+    assert list(Path(doc_path).iterdir()) == []
 
-    argvs = [c.args for c in calls]
-    # Nothing is extracted on the host nor chowned as root.
-    assert not any(a and a[0] in ("/usr/bin/chown", binaries.MV) for a in argvs)
-    assert not os.path.exists(os.path.join(doc_path, "tools"))
+    argvs = [c.args for c in director.build_environment.run.call_args_list]
     # asdf install is NOT called on a hit.
     assert not any(a[:2] == ("asdf", "install") for a in argvs)
-
-
-def test_install_build_tools_cache_hit_does_not_follow_symlinks(docroot, tmp_path):
-    # User code in the container can plant symlinks in the project's path
-    # (e.g. the old ``tools`` extraction dir) pointing anywhere on the host.
-    director = make_director(SPHINX)
-    doc_path = director.data.project.doc_path
-    os.makedirs(doc_path, exist_ok=True)
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    os.symlink(outside, os.path.join(doc_path, "tools"))
-
-    with mock.patch("builder.storage.get_storage", return_value=_cached_tools_storage()):
-        director.install_build_tools()
-
-    assert list(outside.iterdir()) == []
-    assert [p.name for p in Path(doc_path).iterdir()] == ["tools"]
+    assert ("asdf", "global", "python", mock.ANY) in argvs
 
 
 # ---------------------------------------------------------------------------

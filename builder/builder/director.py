@@ -10,8 +10,6 @@ minus Celery.
 """
 
 import os
-import shutil
-import tempfile
 from dataclasses import dataclass
 from dataclasses import field
 from pathlib import Path
@@ -571,8 +569,8 @@ class BuildDirector:
         1. Look up the tarball in the build-tools cache (key
            ``<build_os>-<tool>-<full_version>.tar.gz``). The cache is
            populated out-of-band by an RTD-managed compile job.
-        2. On hit: stream the tarball, extract under the project's doc
-           path, then ``mv`` into ``~/.asdf/installs/<tool>/<version>``.
+        2. On hit: copy the tarball into the container with Docker's
+           ``put_archive``, which extracts it into ``~/.asdf/installs/<tool>``.
         3. On miss: ``asdf install`` (compiles or downloads).
 
         Either way we then ``asdf global`` and ``asdf reshim`` so the
@@ -603,47 +601,16 @@ class BuildDirector:
             tool_version_cached = build_tools_storage.exists(tool_path)
 
             if tool_version_cached:
-                # SECURITY: the project's path is shared with the build container,
-                # where user code has already run, so it may contain symlinks
-                # pointing to arbitrary paths on the host. We never extract the
-                # archive from the host; instead we write it to a new file with a
-                # random name, so it never follows or reuses an existing path,
-                # and extract it from inside the container as the build user.
-                fd, tarball_path = tempfile.mkstemp(
-                    dir=self.data.project.doc_path,
-                    prefix="tool-",
-                    suffix=".tar.gz",
-                )
-                try:
-                    # ``mkstemp`` creates the file as ``0600`` owned by the runner's
-                    # user. In production that's ``docs`` (same uid as the container
-                    # user), so this isn't needed there; in the dev compose setup the
-                    # runner is root, and the container's ``docs`` user couldn't
-                    # read the file otherwise.
-                    # TODO: remove once both runner and container are always the same uid/gid.
-                    os.fchmod(fd, 0o644)
-                    with (
-                        os.fdopen(fd, "wb") as local_fd,
-                        build_tools_storage.open(tool_path, mode="rb") as remote_fd,
-                    ):
-                        shutil.copyfileobj(remote_fd, local_fd)
-
-                    # The archive contains a ``<full_version>/`` directory at its
-                    # root, matching asdf's ``installs/<tool>/<version>`` layout.
-                    cmd = [
-                        binaries.TAR,
-                        "-xzf",
-                        tarball_path,
-                        "-C",
-                        os.path.join(
-                            settings.RTD_DOCKER_WORKDIR,
-                            f".asdf/installs/{tool}",
-                        ),
-                    ]
-                    self.build_environment.run(*cmd, record=False)
-                finally:
-                    # ``unlink`` doesn't follow symlinks.
-                    Path(tarball_path).unlink(missing_ok=True)
+                # The archive contains a ``<full_version>/`` directory at its
+                # root, matching asdf's ``installs/<tool>/<version>`` layout.
+                # Docker extracts it straight into the container, so it never
+                # touches the host or the project's path, which is shared with
+                # the container and may hold symlinks planted by user code.
+                with build_tools_storage.open(tool_path, mode="rb") as tarball:
+                    self.build_environment.put_archive(
+                        os.path.join(settings.RTD_DOCKER_WORKDIR, f".asdf/installs/{tool}"),
+                        tarball,
+                    )
             else:
                 log.debug(
                     "Cached version for tool not found.",
