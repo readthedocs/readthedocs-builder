@@ -12,12 +12,12 @@ Environment variables (all required unless noted):
 - ``RTD_BROKER_URL`` — the Redis URL the readthedocs.org
   web/celery containers also use. The ``build-isolated`` ASG lives
   in the same VPC as the broker so this is a private address.
-- ``RTD_BUILDS_QUEUE`` — the queue this instance consumes (per ASG).
-- ``RTD_BUILDS_MEMORY_LIMIT`` — the build container memory limit when the
+- ``RTD_BUILD_QUEUE`` — the queue this instance consumes (per ASG).
+- ``RTD_BUILD_MEMORY_LIMIT`` — the build container memory limit when the
   project doesn't set one (per ASG, sized to its instance type).
-- ``RTD_BUILDS_TIME_LIMIT`` — the build time limit in seconds when the project
+- ``RTD_BUILD_TIME_LIMIT`` — the build time limit in seconds when the project
   doesn't set one (per ASG; differs per platform).
-- ``RTD_BUILDS_TASK_TIME_LIMIT`` — absolute last-resort task timeout in
+- ``RTD_BUILD_TASK_TIME_LIMIT`` — absolute last-resort task timeout in
   seconds, for a worker hung outside the per-build timeouts. The real ceiling
   is the per-build ``project.container_time_limit``; this is only a backstop.
   Default: ``7200`` (2h). Fixed across platforms, so it is no longer set in
@@ -99,7 +99,7 @@ app.conf.worker_cancel_long_running_tasks_on_connection_loss = True
 # — which is what releases the instance. A hard limit SIGKILLs the child
 # instead, so postrun never runs and the EC2 instance leaks. The hard limit is
 # kept 20% above as a backstop for a task that ignores the soft one.
-TASK_TIME_LIMIT = int(os.environ.get("RTD_BUILDS_TASK_TIME_LIMIT", "7200"))
+TASK_TIME_LIMIT = int(os.environ.get("RTD_BUILD_TASK_TIME_LIMIT", "7200"))
 app.conf.task_soft_time_limit = TASK_TIME_LIMIT
 app.conf.task_time_limit = int(TASK_TIME_LIMIT * 1.2)
 

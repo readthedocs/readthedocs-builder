@@ -5,11 +5,11 @@ import os
 
 # Applied when ``project.container_mem_limit`` is unset.
 # Set per ASG by its user data, sized to the instance type.
-BUILD_MEMORY_LIMIT = os.environ["RTD_BUILDS_MEMORY_LIMIT"]
+BUILD_MEMORY_LIMIT = os.environ["RTD_BUILD_MEMORY_LIMIT"]
 
 # Seconds. Applied when ``project.container_time_limit`` is unset.
 # Set per ASG by its user data (it differs per platform).
-BUILD_TIME_LIMIT = int(os.environ["RTD_BUILDS_TIME_LIMIT"])
+BUILD_TIME_LIMIT = int(os.environ["RTD_BUILD_TIME_LIMIT"])
 
 # Image for uploaded builds.
 UPLOADED_BUILD_OS = "ubuntu-26.04"
@@ -30,7 +30,7 @@ SYNC_VERSIONS_TASK_QUEUE = "web"
 
 # The only queue this worker consumes; set per ASG by its user data.
 # The systemd unit passes the same variable to ``-Q``.
-RUN_BUILD_TASK_QUEUE = os.environ["RTD_BUILDS_QUEUE"]
+RUN_BUILD_TASK_QUEUE = os.environ["RTD_BUILD_QUEUE"]
 
 # The build task this worker runs; must match ``RTD_BUILD_ISOLATED_TASK_NAME``
 # in readthedocs.org settings.

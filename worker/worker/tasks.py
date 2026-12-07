@@ -476,7 +476,7 @@ def _prepare_build(*, api_client, build, version):
 
 
 # ``git ls-remote`` is one network round trip; the app-level default
-# (``RTD_BUILDS_TASK_TIME_LIMIT``, 2h) is sized for builds, not for this.
+# (``RTD_BUILD_TASK_TIME_LIMIT``, 2h) is sized for builds, not for this.
 SYNC_REPOSITORY_TIME_LIMIT = 120
 
 

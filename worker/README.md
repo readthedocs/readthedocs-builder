@@ -5,7 +5,7 @@ The host-side half of an isolated build. A minimal Celery worker that runs
 
 It's installed on a Packer-baked AMI and runs as a systemd service, one worker
 process per EC2 instance in a `build-isolated*` ASG. The worker consumes its
-ASG's queue (`RTD_BUILDS_QUEUE`, e.g. `build:isolated` for the `build-isolated`
+ASG's queue (`RTD_BUILD_QUEUE`, e.g. `build:isolated` for the `build-isolated`
 ASG) and cancels that consumer as soon as its first
 `run_build` task arrives, so it handles a single build and then the instance
 is terminated.
