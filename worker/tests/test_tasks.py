@@ -310,7 +310,7 @@ def test_task_received_cancels_the_queue_consumer(consumer):
 
     tasks._on_run_build_received(consumer, request=request)
 
-    assert consumer.cancelled == ["build:isolated"]
+    assert consumer.cancelled == [constants.RUN_BUILD_TASK_QUEUE]
 
 
 def test_task_received_keeps_consuming_under_docker_compose(consumer, monkeypatch):
