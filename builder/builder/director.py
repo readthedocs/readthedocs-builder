@@ -83,6 +83,17 @@ class TaskData:
     default_branch: str | None = None
 
 
+def _is_build_timeout(exc: BaseException | None) -> bool:
+    """Whether ``exc``, or an exception it wraps, is the build time limit."""
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        if getattr(exc, "message_id", None) == BuildUserError.BUILD_TIME_OUT:
+            return True
+        exc = exc.__cause__ or exc.__context__
+    return False
+
+
 class BuildDirector:
     """
     Orchestrates the documentation build steps.
@@ -153,6 +164,34 @@ class BuildDirector:
         commit = self.vcs_repository.commit
         if commit:
             self.data.build["commit"] = commit
+
+        self.record_base_commit()
+
+    def record_base_commit(self):
+        """
+        Report the base commit once the PR has merged it in.
+
+        readthedocs.org refreshes the file tree diff's base snapshot from it.
+        Best effort: an API that doesn't send ``base_commit`` yet, or a failing
+        check, never fails the build.
+        """
+        # Drop the answer of a previous attempt at this build: the payload of
+        # a redelivered build still carries it.
+        self.data.build.pop("base_commit", None)
+        base_commit = self.data.version.base_commit
+        if not self.data.version.is_external or not base_commit:
+            return
+        try:
+            if self.vcs_repository.contains_commit(base_commit):
+                self.data.build["base_commit"] = base_commit
+        except BuildCancelled:
+            raise
+        except Exception as exc:
+            # The time limit is a one-shot alarm, and the VCS backend wraps it
+            # in a ``RepositoryError``: swallowing it would let the build run on.
+            if _is_build_timeout(exc):
+                raise BuildUserError(BuildUserError.BUILD_TIME_OUT) from exc
+            log.exception("Failed to check for the base commit.")
 
     def create_vcs_environment(self):
         """Build the VCS-time :class:`BuildEnvironment` (no config yet)."""
