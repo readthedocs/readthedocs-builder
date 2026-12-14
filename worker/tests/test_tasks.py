@@ -279,7 +279,7 @@ def test_cancel_build_finalizes_the_build_as_cancelled(api_client, fail_build_ap
     assert patched == {"state": "cancelled", "success": False, "length": 0}
 
 
-def test_cancel_build_by_web_does_not_post_a_notification(api_client, fail_build_api):
+def test_cancel_requested_does_not_post_a_notification(api_client, fail_build_api):
     tasks._cancel_build(api_client, 42, BuildCancelRequested())
 
     assert not requests_for(fail_build_api, "POST", "/api/v2/notifications/")
@@ -288,7 +288,7 @@ def test_cancel_build_by_web_does_not_post_a_notification(api_client, fail_build
     assert patched == {"state": "cancelled", "success": False, "length": 0}
 
 
-def test_cancellation_handlers_raise_build_cancelled_by_web_on_sigint():
+def test_cancellation_handlers_raise_build_cancel_requested_on_sigint():
     """A revoke lands as SIGINT; it must not surface as a KeyboardInterrupt."""
     with pytest.raises(BuildCancelRequested), tasks._cancellation_handlers():
         os.kill(os.getpid(), signal.SIGINT)

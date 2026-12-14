@@ -111,7 +111,7 @@ def test_run_refuses_to_build_a_disabled_project(docroot):
     runner._finalize.assert_called_once()
 
 
-def test_run_cancelled_by_web_does_not_attach_a_notification(docroot):
+def test_run_cancel_requested_does_not_attach_a_notification(docroot):
     runner = _make_runner(
         {
             "build": {"os": "ubuntu-22.04", "tools": {"python": "3"}},
@@ -137,8 +137,8 @@ def test_on_cancel_raises_when_not_uploading(docroot):
     assert excinfo.value.message_id == BuildCancelled.CANCELLED_BY_USER
 
 
-def test_on_cancel_from_web_raises_build_cancelled_by_web(docroot):
-    # ``cancel_build`` in readthedocs.org revokes the task with SIGINT.
+def test_on_cancel_sigint_raises_build_cancel_requested(docroot):
+    # ``cancel_build`` revokes the task with SIGINT.
     runner = Runner(make_director().data)
     runner._in_upload = False
 
