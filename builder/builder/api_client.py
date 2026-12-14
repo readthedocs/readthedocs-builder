@@ -27,7 +27,10 @@ class TimeoutHTTPAdapter(requests.adapters.HTTPAdapter):
         super().__init__(*args, **kwargs)
 
     def send(self, request, **kwargs):
-        kwargs.setdefault("timeout", self._timeout)
+        # ``Session.send`` always passes ``timeout``, as ``None`` when the caller
+        # didn't set one, so ``setdefault`` would never apply ours.
+        if kwargs.get("timeout") is None:
+            kwargs["timeout"] = self._timeout
         return super().send(request, **kwargs)
 
 
