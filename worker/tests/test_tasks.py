@@ -6,7 +6,7 @@ import types
 import pytest
 
 from builder.exceptions import BuildCancelled
-from builder.exceptions import BuildCancelledByWeb
+from builder.exceptions import BuildCancelRequested
 from conftest import API_URL
 from conftest import JSON
 from worker import constants
@@ -202,7 +202,7 @@ def test_fetch_build_raises_cancelled_when_the_build_was_cancelled_while_queued(
         headers=JSON,
     )
 
-    with pytest.raises(BuildCancelledByWeb):
+    with pytest.raises(BuildCancelRequested):
         tasks._fetch_build(api_client, 42)
 
     # Stops before the version is fetched.
@@ -280,7 +280,7 @@ def test_cancel_build_finalizes_the_build_as_cancelled(api_client, fail_build_ap
 
 
 def test_cancel_build_by_web_does_not_post_a_notification(api_client, fail_build_api):
-    tasks._cancel_build(api_client, 42, BuildCancelledByWeb())
+    tasks._cancel_build(api_client, 42, BuildCancelRequested())
 
     assert not requests_for(fail_build_api, "POST", "/api/v2/notifications/")
 
@@ -290,7 +290,7 @@ def test_cancel_build_by_web_does_not_post_a_notification(api_client, fail_build
 
 def test_cancellation_handlers_raise_build_cancelled_by_web_on_sigint():
     """A revoke lands as SIGINT; it must not surface as a KeyboardInterrupt."""
-    with pytest.raises(BuildCancelledByWeb), tasks._cancellation_handlers():
+    with pytest.raises(BuildCancelRequested), tasks._cancellation_handlers():
         os.kill(os.getpid(), signal.SIGINT)
 
 

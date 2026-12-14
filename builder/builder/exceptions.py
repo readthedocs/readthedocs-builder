@@ -82,12 +82,12 @@ class BuildCancelled(BuildUserError):
     SKIPPED_EXIT_CODE_183 = "build:user:exit-code-183"
 
 
-class BuildCancelledByWeb(BuildCancelled):
+class BuildCancelRequested(BuildCancelled):
     """
-    readthedocs.org cancelled the build.
+    A cancel was requested for the build: by the user, a newer build, or the inactivity check.
 
-    It already attached the notification saying why (the user, a newer build,
-    inactivity), so the builder must not attach one.
+    ``cancel_build`` already attached the notification saying why,
+    so the builder must not attach one.
     """
 
     def __init__(self):

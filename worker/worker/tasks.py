@@ -33,7 +33,7 @@ from builder.api_client import get_version
 from builder.api_client import setup_api
 from builder.entrypoint import run_build as run_builder
 from builder.exceptions import BuildCancelled
-from builder.exceptions import BuildCancelledByWeb
+from builder.exceptions import BuildCancelRequested
 from builder.lsremote import find_duplicate_reserved_versions
 from builder.lsremote import parse_lsremote
 from builder.refspec import EXTERNAL
@@ -118,9 +118,9 @@ def _cancellation_handlers():
     a bare ``KeyboardInterrupt`` and the build would be reported as a plain
     failure.
 
-    readthedocs.org attaches the notification saying why it cancelled the build,
-    so SIGINT doesn't attach one. SIGTERM doesn't come from ``cancel_build``,
-    so it still does.
+    ``cancel_build`` attaches the notification saying why the build was
+    cancelled, so SIGINT doesn't attach one. SIGTERM doesn't come from
+    ``cancel_build``, so it still does.
 
     The previous handlers are restored on exit. Leaving them installed
     would log a false "Cancellation signal received." on every build when
@@ -130,7 +130,7 @@ def _cancellation_handlers():
     def _on_cancel(signum, frame):
         log.warning("Cancellation signal received.", signal=signum)
         if signum == signal.SIGINT:
-            raise BuildCancelledByWeb()
+            raise BuildCancelRequested()
         raise BuildCancelled(BuildCancelled.CANCELLED_BY_USER)
 
     previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
@@ -186,7 +186,7 @@ def _cancel_build(api_client, build_pk: int, exc: BuildCancelled) -> None:
     driving the build it catches ``BuildCancelled`` itself and reports it.
     """
     log.warning("Build cancelled.", build_id=build_pk)
-    if not isinstance(exc, BuildCancelledByWeb):
+    if not isinstance(exc, BuildCancelRequested):
         _post_notification(api_client, build_pk, exc.message_id, {})
     _finalize_build(api_client, build_pk, state="cancelled")
 
@@ -425,7 +425,7 @@ def _fetch_build(api_client, build_pk):
     # Check for builds that were cancelled in the DB while queued in Redis.
     if build.get("state") == "cancelled":
         log.info("Build already cancelled. Skipping.", build_id=build_pk)
-        raise BuildCancelledByWeb()
+        raise BuildCancelRequested()
 
     # Duplicate delivery (e.g. broker redelivery) of a build that already finished.
     if build.get("state") == "finished":

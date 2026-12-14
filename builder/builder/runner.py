@@ -40,7 +40,7 @@ from builder.constants import UNDELETABLE_ARTIFACT_TYPES
 from builder.director import BuildDirector
 from builder.exceptions import BuildAppError
 from builder.exceptions import BuildCancelled
-from builder.exceptions import BuildCancelledByWeb
+from builder.exceptions import BuildCancelRequested
 from builder.exceptions import BuildUserError
 from builder.filesystem import assert_path_is_inside_docroot
 
@@ -146,7 +146,7 @@ class Runner:
                 self._state = BUILD_STATE_CANCELLED
                 log.info("Build cancelled.")
 
-            if not isinstance(exc, BuildCancelledByWeb):
+            if not isinstance(exc, BuildCancelRequested):
                 self._attach_failure_notification(exc)
             # ``BuildAppError`` represents *our* bugs (AWS failures, dispatch
             # errors, etc.). Re-raise so the traceback ends up in New Relic /
@@ -215,8 +215,8 @@ class Runner:
         etc. forever. Python's default would raise ``KeyboardInterrupt``,
         finalizing the Build as a plain failure.
 
-        readthedocs.org attaches the notification saying why it cancelled the
-        build, so SIGINT doesn't attach one. SIGTERM doesn't come from
+        ``cancel_build`` attaches the notification saying why the build was
+        cancelled, so SIGINT doesn't attach one. SIGTERM doesn't come from
         ``cancel_build``, so it still does.
 
         The worker installs equivalent handlers around the whole task
@@ -242,7 +242,7 @@ class Runner:
             return
         log.warning("Cancellation signal received.", signal=signum)
         if signum == signal.SIGINT:
-            raise BuildCancelledByWeb()
+            raise BuildCancelRequested()
         raise BuildCancelled(BuildCancelled.CANCELLED_BY_USER)
 
     # ---- API state transitions ----

@@ -19,7 +19,7 @@ from conftest import make_director
 from builder.constants import MESSAGE_BUILD_MEDIA_SIZE_EXCEEDED
 from builder.exceptions import BuildAppError
 from builder.exceptions import BuildCancelled
-from builder.exceptions import BuildCancelledByWeb
+from builder.exceptions import BuildCancelRequested
 from builder.exceptions import BuildUserError
 from builder.runner import Runner
 
@@ -118,7 +118,7 @@ def test_run_cancelled_by_web_does_not_attach_a_notification(docroot):
             "sphinx": {"configuration": "conf.py"},
         }
     )
-    runner.director.setup_vcs.side_effect = BuildCancelledByWeb()
+    runner.director.setup_vcs.side_effect = BuildCancelRequested()
 
     runner.run()
 
@@ -142,7 +142,7 @@ def test_on_cancel_from_web_raises_build_cancelled_by_web(docroot):
     runner = Runner(make_director().data)
     runner._in_upload = False
 
-    with pytest.raises(BuildCancelledByWeb):
+    with pytest.raises(BuildCancelRequested):
         runner._on_cancel(signal.SIGINT, None)
 
 
