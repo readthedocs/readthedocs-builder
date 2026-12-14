@@ -191,17 +191,6 @@ class BuildCommand(BuildCommandResultMixin):
         self.demux = demux
         self.exit_code = None
 
-        if self.build_env:
-            if self.build_env.project and self.build_env.version:
-                structlog.contextvars.bind_contextvars(
-                    project_slug=self.build_env.project.slug,
-                    version_slug=self.build_env.version.slug,
-                )
-            if self.build_env.build:
-                structlog.contextvars.bind_contextvars(
-                    build_id=self.build_env.build.get("id"),
-                )
-
     def __str__(self):
         output = ""
         if self.output is not None:

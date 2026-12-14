@@ -57,10 +57,6 @@ class PythonEnvironment:
             raise ValueError("PythonEnvironment requires a parsed config object")
         self.config = config
         self.checkout_path = self.project.checkout_path(self.version.slug)
-        structlog.contextvars.bind_contextvars(
-            project_slug=self.project.slug,
-            version_slug=self.version.slug,
-        )
 
     def install_requirements(self):
         """Install every entry in ``python.install`` according to its type."""

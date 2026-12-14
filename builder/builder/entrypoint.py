@@ -63,13 +63,21 @@ def run_build(
     API — the worker's job was to get us this far.
     """
     build_pk = build["id"]
-    structlog.contextvars.bind_contextvars(build_id=build_pk)
-
     version = APIVersion(**version)
     project = version.project
+    # The worker binds these too; binding here keeps the builder's lines
+    # findable by project and version whoever calls it.
+    structlog.contextvars.bind_contextvars(
+        build_id=build_pk,
+        project_id=project.id,
+        project_slug=project.slug,
+        version_id=version.id,
+        version_slug=version.slug,
+        version_type=version.type,
+    )
 
     build_url = f"https://{production_domain}/projects/{project.slug}/builds/{build_pk}/"
-    log.info("Building.", build_url=build_url, project_slug=project.slug)
+    log.info("Building.", build_url=build_url)
 
     # Wipe the project's full doc_path so re-runs start fresh: stale
     # virtualenvs and conda envs from a prior asdf-installed Python

@@ -4,6 +4,8 @@ import time
 import types
 
 import pytest
+import structlog
+from structlog.testing import capture_logs
 
 from builder.exceptions import BuildCancelled
 from conftest import API_URL
@@ -624,3 +626,153 @@ def test_no_healthcheck_host_is_a_no_op():
     tasks._start_healthcheck(client, "build-42", {}, 42)
 
     assert client.execs == []
+
+
+# Log context (#60): every line of a build carries its project and version.
+
+
+@pytest.fixture
+def log_context():
+    """Start and end each test with an empty structlog context."""
+    structlog.contextvars.clear_contextvars()
+    yield
+    structlog.contextvars.clear_contextvars()
+
+
+def capture_logs_with_context():
+    """Capture log entries with the bound context merged in, as in production."""
+    return capture_logs(processors=[structlog.contextvars.merge_contextvars])
+
+
+ENVIRONMENT = {"RTD_API_URL": API_URL, "RTD_PRODUCTION_DOMAIN": "readthedocs.org"}
+
+
+def _run_build():
+    tasks.run_build(build_pk=42, build_api_key="TOKEN", environment=ENVIRONMENT)
+
+
+@pytest.fixture
+def bootstrap_fails_with(monkeypatch, mock_api, fail_build_api):
+    """Drive ``run_build`` until ``_prepare_build`` raises the given exception."""
+
+    def _setup(exc):
+        mock_api(project={"slug": "pip"}, version={"slug": "latest", "type": "branch"})
+        monkeypatch.setattr(tasks.instance, "protect", lambda *args: None)
+
+        def prepare(**kwargs):
+            raise exc
+
+        monkeypatch.setattr(tasks, "_prepare_build", prepare)
+
+    return _setup
+
+
+def test_fetch_build_binds_the_project_and_version_to_the_log_context(
+    log_context, api_client, mock_api
+):
+    mock_api(project={"slug": "pip"}, version={"slug": "latest", "type": "branch"})
+
+    tasks._fetch_build(api_client, 42)
+
+    assert structlog.contextvars.get_contextvars() == {
+        "version_id": 10,
+        "project_id": 1,
+        "project_slug": "pip",
+        "version_slug": "latest",
+        "version_type": "branch",
+    }
+
+
+def test_fetch_build_binds_the_version_before_failing_on_a_missing_project(
+    log_context, api_client, mock_api
+):
+    mock_api(version={"project": None})
+
+    with pytest.raises(PreContainerFailure):
+        tasks._fetch_build(api_client, 42)
+
+    context = structlog.contextvars.get_contextvars()
+    assert context["version_id"] == 10
+    # Missing values aren't bound as ``None``.
+    assert "project_id" not in context
+    assert "project_slug" not in context
+
+
+def test_bootstrap_failure_logs_carry_the_project_and_version(log_context, bootstrap_fails_with):
+    bootstrap_fails_with(PreContainerFailure(BuildUserError.GENERIC))
+
+    with capture_logs_with_context() as logs:
+        _run_build()
+
+    failure = next(entry for entry in logs if entry["event"] == "Failing build at bootstrap.")
+    assert failure["build_id"] == 42
+    assert failure["project_slug"] == "pip"
+    assert failure["version_slug"] == "latest"
+
+
+def test_bootstrap_cancellation_logs_carry_the_project_and_version(
+    log_context, bootstrap_fails_with
+):
+    bootstrap_fails_with(BuildCancelled(BuildCancelled.CANCELLED_BY_USER))
+
+    with capture_logs_with_context() as logs:
+        _run_build()
+
+    cancelled = next(entry for entry in logs if entry["event"] == "Build cancelled.")
+    assert cancelled["build_id"] == 42
+    assert cancelled["project_slug"] == "pip"
+    assert cancelled["version_slug"] == "latest"
+
+
+def test_run_build_drops_the_context_of_a_previous_task(log_context, bootstrap_fails_with):
+    """A recycled process must not tag this build's lines with another build's."""
+    structlog.contextvars.bind_contextvars(build_id=1, project_slug="stale", build_os="stale")
+    bootstrap_fails_with(PreContainerFailure(BuildUserError.GENERIC))
+
+    with capture_logs_with_context() as logs:
+        _run_build()
+
+    received = next(entry for entry in logs if entry["event"] == "Received run_build task.")
+    assert received["build_id"] == 42
+    assert "project_slug" not in received
+    assert "build_os" not in received
+    assert structlog.contextvars.get_contextvars()["project_slug"] == "pip"
+    assert "build_os" not in structlog.contextvars.get_contextvars()
+
+
+def test_run_build_keeps_its_context_for_postrun(
+    log_context, bootstrap_fails_with, poweroff, requests_mock
+):
+    """``task_postrun`` logs the release with the build's context still bound."""
+    bootstrap_fails_with(PreContainerFailure(BuildUserError.GENERIC))
+    _run_build()
+    _release_api(requests_mock, "failed")
+
+    with capture_logs_with_context() as logs:
+        _postrun(no_self_terminate=True)
+
+    (kept,) = [entry for entry in logs if entry["event"].startswith("Instance release failed")]
+    assert kept["build_id"] == 42
+    assert kept["project_slug"] == "pip"
+
+
+def test_task_received_logs_the_build_id(log_context, consumer):
+    request = types.SimpleNamespace(name=constants.RUN_BUILD_TASK_NAME, kwargs={"build_pk": 42})
+
+    with capture_logs() as logs:
+        tasks._on_run_build_received(consumer, request=request)
+
+    assert logs[0]["build_id"] == 42
+    # Logged, not bound: the main process outlives this build.
+    assert structlog.contextvars.get_contextvars() == {}
+
+
+@pytest.mark.parametrize("kwargs", [None, {}])
+def test_task_received_still_cancels_without_task_kwargs(log_context, consumer, kwargs):
+    request = types.SimpleNamespace(name=constants.RUN_BUILD_TASK_NAME, kwargs=kwargs)
+
+    with capture_logs() as logs:
+        tasks._on_run_build_received(consumer, request=request)
+
+    assert logs[0]["build_id"] is None
+    assert consumer.cancelled == [constants.RUN_BUILD_TASK_QUEUE]

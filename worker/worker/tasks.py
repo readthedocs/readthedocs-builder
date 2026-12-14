@@ -178,7 +178,7 @@ def _cancel_build(api_client, build_pk: int) -> None:
     Only called when the signal lands outside the runner: once the runner is
     driving the build it catches ``BuildCancelled`` itself and reports it.
     """
-    log.warning("Build cancelled.", build_id=build_pk)
+    log.warning("Build cancelled.")
     _post_notification(api_client, build_pk, BuildCancelled.CANCELLED_BY_USER, {})
     _finalize_build(api_client, build_pk, state="cancelled")
 
@@ -202,7 +202,7 @@ def _post_notification(api_client, build_pk: int, message_id: str, format_values
             }
         )
     except Exception:
-        log.exception("Failed to POST notification for build.", build_id=build_pk)
+        log.exception("Failed to POST notification for build.")
 
 
 def _finalize_build(api_client, build_pk: int, *, state: str) -> None:
@@ -216,7 +216,7 @@ def _finalize_build(api_client, build_pk: int, *, state: str) -> None:
             }
         )
     except Exception:
-        log.exception("Failed to PATCH build to final state.", build_id=build_pk, state=state)
+        log.exception("Failed to PATCH build to final state.", state=state)
 
 
 @app.task(name=constants.RUN_BUILD_TASK_NAME, bind=True, acks_late=True)
@@ -246,6 +246,10 @@ def run_build(self, *, build_pk, build_api_key, environment, no_self_terminate=F
     notification. Then return normally so ``task_postrun`` still fires
     and the instance self-terminates.
     """
+    # Start from a clean context so nothing bound by a previous task in this
+    # process leaks into this build's lines. The context is left in place on
+    # return, so ``task_postrun`` (same process and thread) still logs with it.
+    structlog.contextvars.clear_contextvars()
     structlog.contextvars.bind_contextvars(build_id=build_pk)
     log.info("Received run_build task.", no_self_terminate=no_self_terminate)
 
@@ -416,12 +420,12 @@ def _fetch_build(api_client, build_pk):
 
     # Check for builds that were cancelled in the DB while queued in Redis.
     if build.get("state") == "cancelled":
-        log.info("Build already cancelled. Skipping.", build_id=build_pk)
+        log.info("Build already cancelled. Skipping.")
         raise BuildCancelled(BuildCancelled.CANCELLED_BY_USER)
 
     # Duplicate delivery (e.g. broker redelivery) of a build that already finished.
     if build.get("state") == "finished":
-        log.info("Build already finished. Skipping.", build_id=build_pk)
+        log.info("Build already finished. Skipping.")
         raise BuildAlreadyFinished()
 
     version_pk = build.get("version")
@@ -431,8 +435,20 @@ def _fetch_build(api_client, build_pk):
             log_message=f"Build {build_pk} has no version pk.",
         )
 
+    # Bound as soon as each is known, so every later line of the build — the
+    # worker's and the builder's — can be found by project and version.
+    structlog.contextvars.bind_contextvars(version_id=version_pk)
     version = get_version(api_client, version_pk)
-    if not (version.get("project") or {}).get("id"):
+    project = version.get("project") or {}
+    context = {
+        "project_id": project.get("id"),
+        "project_slug": project.get("slug"),
+        "version_slug": version.get("slug"),
+        "version_type": version.get("type"),
+    }
+    # Skip missing values, so a lookup for lines without a project still finds them.
+    structlog.contextvars.bind_contextvars(**{k: v for k, v in context.items() if v is not None})
+    if not project.get("id"):
         raise PreContainerFailure(
             BuildAppError.GENERIC_WITH_BUILD_ID,
             log_message=f"Version {version_pk} has no project pk.",
@@ -499,6 +515,7 @@ def sync_repository(self, *, project_pk, build_api_key, environment):
     Unlike ``run_build`` this must NOT self-terminate the instance -- one
     ``ls-remote`` is not worth an EC2 lifecycle.
     """
+    structlog.contextvars.clear_contextvars()
     structlog.contextvars.bind_contextvars(project_id=project_pk)
     log.info("Received sync_repository task.")
 
@@ -551,7 +568,12 @@ def _on_run_build_received(sender, request=None, **_):
     if os.environ.get("RTD_DOCKER_COMPOSE"):
         return
 
-    log.info("Cancelling queue consumer; this instance runs one build only.")
+    # Runs in the main process, outside the task's logging context. Never let
+    # this lookup raise: that would skip the cancel below.
+    log.info(
+        "Cancelling queue consumer; this instance runs one build only.",
+        build_id=(getattr(request, "kwargs", None) or {}).get("build_pk"),
+    )
     sender.cancel_task_queue(constants.RUN_BUILD_TASK_QUEUE)
 
 

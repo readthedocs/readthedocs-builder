@@ -3,6 +3,7 @@
 from unittest import mock
 
 import pytest
+import structlog
 
 from conftest import API_URL
 from conftest import JSON
@@ -129,3 +130,20 @@ def test_does_not_touch_the_instance_lifecycle(monkeypatch, project_api):
     protection.assert_not_called()
     release.assert_not_called()
     poweroff.assert_not_called()
+
+
+def test_drops_the_context_of_a_previous_task(monkeypatch, project_api):
+    """A recycled process must not tag this sync's lines with a previous build's."""
+    project_api()
+    monkeypatch.setattr(tasks, "lsremote", lambda **kwargs: "aaa\trefs/heads/main\n")
+    monkeypatch.setattr(tasks, "app", mock.MagicMock())
+    structlog.contextvars.clear_contextvars()
+    structlog.contextvars.bind_contextvars(build_id=42, version_slug="stale")
+
+    try:
+        _call()
+        context = structlog.contextvars.get_contextvars()
+    finally:
+        structlog.contextvars.clear_contextvars()
+
+    assert context == {"project_id": 7, "project_slug": "pip"}

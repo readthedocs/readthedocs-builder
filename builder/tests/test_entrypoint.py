@@ -3,6 +3,8 @@
 from unittest import mock
 
 import pytest
+import structlog
+from structlog.testing import capture_logs
 
 from builder import entrypoint
 
@@ -106,3 +108,24 @@ def test_run_build_defaults_to_a_public_platform(docroot, runner):
 
     assert task_data(runner).allow_private_repos is False
     assert task_data(runner).s3_endpoint_url is None
+
+
+def test_run_build_binds_the_build_context_before_its_first_line(docroot, runner):
+    """The runner's lines are findable by project and version, whoever calls it."""
+    version = {**VERSION_PAYLOAD, "id": 10, "project": {**VERSION_PAYLOAD["project"], "id": 7}}
+    structlog.contextvars.clear_contextvars()
+
+    try:
+        with capture_logs(processors=[structlog.contextvars.merge_contextvars]) as logs:
+            run(version=version)
+    finally:
+        structlog.contextvars.clear_contextvars()
+
+    first = logs[0]
+    assert first["event"] == "Building."
+    assert first["build_id"] == 42
+    assert first["project_id"] == 7
+    assert first["project_slug"] == "pip"
+    assert first["version_id"] == 10
+    assert first["version_slug"] == "latest"
+    assert first["version_type"] == "branch"
