@@ -9,6 +9,7 @@ Everything else in ``run()`` (API claims, artifact upload, signal handlers) is
 stubbed at the runner's own seams.
 """
 
+import signal
 from pathlib import Path
 from unittest import mock
 
@@ -18,6 +19,7 @@ from conftest import make_director
 from builder.constants import MESSAGE_BUILD_MEDIA_SIZE_EXCEEDED
 from builder.exceptions import BuildAppError
 from builder.exceptions import BuildCancelled
+from builder.exceptions import BuildCancelledByWeb
 from builder.exceptions import BuildUserError
 from builder.runner import Runner
 
@@ -109,12 +111,39 @@ def test_run_refuses_to_build_a_disabled_project(docroot):
     runner._finalize.assert_called_once()
 
 
+def test_run_cancelled_by_web_does_not_attach_a_notification(docroot):
+    runner = _make_runner(
+        {
+            "build": {"os": "ubuntu-22.04", "tools": {"python": "3"}},
+            "sphinx": {"configuration": "conf.py"},
+        }
+    )
+    runner.director.setup_vcs.side_effect = BuildCancelledByWeb()
+
+    runner.run()
+
+    runner.director.attach_notification.assert_not_called()
+    assert runner._state == "cancelled"
+    runner._finalize.assert_called_once()
+
+
 def test_on_cancel_raises_when_not_uploading(docroot):
     runner = Runner(make_director().data)
     runner._in_upload = False
 
-    with pytest.raises(BuildCancelled):
-        runner._on_cancel(15, None)
+    with pytest.raises(BuildCancelled) as excinfo:
+        runner._on_cancel(signal.SIGTERM, None)
+
+    assert excinfo.value.message_id == BuildCancelled.CANCELLED_BY_USER
+
+
+def test_on_cancel_from_web_raises_build_cancelled_by_web(docroot):
+    # ``cancel_build`` in readthedocs.org revokes the task with SIGINT.
+    runner = Runner(make_director().data)
+    runner._in_upload = False
+
+    with pytest.raises(BuildCancelledByWeb):
+        runner._on_cancel(signal.SIGINT, None)
 
 
 def test_on_cancel_deferred_during_upload(docroot):

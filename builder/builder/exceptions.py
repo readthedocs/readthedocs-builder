@@ -82,6 +82,18 @@ class BuildCancelled(BuildUserError):
     SKIPPED_EXIT_CODE_183 = "build:user:exit-code-183"
 
 
+class BuildCancelledByWeb(BuildCancelled):
+    """
+    readthedocs.org cancelled the build.
+
+    It already attached the notification saying why (the user, a newer build,
+    inactivity), so the builder must not attach one.
+    """
+
+    def __init__(self):
+        super().__init__(message_id=None)
+
+
 class MkDocsYAMLParseError(BuildUserError):
     GENERIC_WITH_PARSE_EXCEPTION = "build:user:mkdocs:yaml-parse"
     INVALID_DOCS_DIR_CONFIG = "build:user:mkdocs:invalid-dir-config"

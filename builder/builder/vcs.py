@@ -122,8 +122,8 @@ class Backend:
         kwargs.update({"cwd": self.working_dir})
         try:
             build_cmd = self.environment.run(*cmd, **kwargs)
-        except BuildCancelled as exc:
-            raise BuildCancelled(message_id=BuildCancelled.CANCELLED_BY_USER) from exc
+        except BuildCancelled:
+            raise
         except BuildUserError as exc:
             raise RepositoryError(message_id=RepositoryError.GENERIC) from exc
         return (build_cmd.exit_code, build_cmd.output, build_cmd.error)

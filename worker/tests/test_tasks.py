@@ -6,6 +6,7 @@ import types
 import pytest
 
 from builder.exceptions import BuildCancelled
+from builder.exceptions import BuildCancelledByWeb
 from conftest import API_URL
 from conftest import JSON
 from worker import constants
@@ -201,7 +202,7 @@ def test_fetch_build_raises_cancelled_when_the_build_was_cancelled_while_queued(
         headers=JSON,
     )
 
-    with pytest.raises(BuildCancelled):
+    with pytest.raises(BuildCancelledByWeb):
         tasks._fetch_build(api_client, 42)
 
     # Stops before the version is fetched.
@@ -267,7 +268,9 @@ def test_fail_build_authenticates_with_the_build_api_key(api_client, fail_build_
 
 
 def test_cancel_build_finalizes_the_build_as_cancelled(api_client, fail_build_api):
-    tasks._cancel_build(api_client, 42)
+    exc = BuildCancelled(BuildCancelled.CANCELLED_BY_USER)
+
+    tasks._cancel_build(api_client, 42, exc)
 
     posted = requests_for(fail_build_api, "POST", "/api/v2/notifications/")[0].json()
     assert posted["message_id"] == BuildCancelled.CANCELLED_BY_USER
@@ -276,10 +279,24 @@ def test_cancel_build_finalizes_the_build_as_cancelled(api_client, fail_build_ap
     assert patched == {"state": "cancelled", "success": False, "length": 0}
 
 
-def test_cancellation_handlers_raise_build_cancelled():
+def test_cancel_build_by_web_does_not_post_a_notification(api_client, fail_build_api):
+    tasks._cancel_build(api_client, 42, BuildCancelledByWeb())
+
+    assert not requests_for(fail_build_api, "POST", "/api/v2/notifications/")
+
+    patched = requests_for(fail_build_api, "PATCH", "/api/v2/build/42/")[0].json()
+    assert patched == {"state": "cancelled", "success": False, "length": 0}
+
+
+def test_cancellation_handlers_raise_build_cancelled_by_web_on_sigint():
     """A revoke lands as SIGINT; it must not surface as a KeyboardInterrupt."""
+    with pytest.raises(BuildCancelledByWeb), tasks._cancellation_handlers():
+        os.kill(os.getpid(), signal.SIGINT)
+
+
+def test_cancellation_handlers_raise_build_cancelled_on_sigterm():
     with pytest.raises(BuildCancelled) as excinfo, tasks._cancellation_handlers():
-            os.kill(os.getpid(), signal.SIGINT)
+        os.kill(os.getpid(), signal.SIGTERM)
 
     assert excinfo.value.message_id == BuildCancelled.CANCELLED_BY_USER
 

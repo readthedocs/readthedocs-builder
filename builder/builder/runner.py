@@ -40,6 +40,7 @@ from builder.constants import UNDELETABLE_ARTIFACT_TYPES
 from builder.director import BuildDirector
 from builder.exceptions import BuildAppError
 from builder.exceptions import BuildCancelled
+from builder.exceptions import BuildCancelledByWeb
 from builder.exceptions import BuildUserError
 from builder.filesystem import assert_path_is_inside_docroot
 
@@ -145,7 +146,8 @@ class Runner:
                 self._state = BUILD_STATE_CANCELLED
                 log.info("Build cancelled.")
 
-            self._attach_failure_notification(exc)
+            if not isinstance(exc, BuildCancelledByWeb):
+                self._attach_failure_notification(exc)
             # ``BuildAppError`` represents *our* bugs (AWS failures, dispatch
             # errors, etc.). Re-raise so the traceback ends up in New Relic /
             # ``docker logs`` for debugging. ``BuildCancelled`` and
@@ -208,10 +210,14 @@ class Runner:
         with ``signal="SIGINT", terminate=True``, and the build runs in that
         very process — so the signal lands here. Translating it into an
         exception is what lets the lifecycle's ``try/except/finally`` run
-        (cancellation notification + finalize PATCH with success=False)
+        (finalize PATCH with success=False)
         instead of leaving the build stuck in ``cloning`` / ``installing`` /
         etc. forever. Python's default would raise ``KeyboardInterrupt``,
-        finalizing the Build as a plain failure with no notification.
+        finalizing the Build as a plain failure.
+
+        readthedocs.org attaches the notification saying why it cancelled the
+        build, so SIGINT doesn't attach one. SIGTERM doesn't come from
+        ``cancel_build``, so it still does.
 
         The worker installs equivalent handlers around the whole task
         (``worker.tasks._install_cancellation_handlers``) so a cancellation
@@ -235,6 +241,8 @@ class Runner:
             )
             return
         log.warning("Cancellation signal received.", signal=signum)
+        if signum == signal.SIGINT:
+            raise BuildCancelledByWeb()
         raise BuildCancelled(BuildCancelled.CANCELLED_BY_USER)
 
     # ---- API state transitions ----

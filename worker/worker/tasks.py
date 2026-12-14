@@ -33,6 +33,7 @@ from builder.api_client import get_version
 from builder.api_client import setup_api
 from builder.entrypoint import run_build as run_builder
 from builder.exceptions import BuildCancelled
+from builder.exceptions import BuildCancelledByWeb
 from builder.lsremote import find_duplicate_reserved_versions
 from builder.lsremote import parse_lsremote
 from builder.refspec import EXTERNAL
@@ -115,7 +116,11 @@ def _cancellation_handlers():
     signal can land at any point — including the bootstrap, before the runner
     installs its own (upload-aware) handlers. Without this it would surface as
     a bare ``KeyboardInterrupt`` and the build would be reported as a plain
-    failure, with no cancellation notification.
+    failure.
+
+    readthedocs.org attaches the notification saying why it cancelled the build,
+    so SIGINT doesn't attach one. SIGTERM doesn't come from ``cancel_build``,
+    so it still does.
 
     The previous handlers are restored on exit. Leaving them installed
     would log a false "Cancellation signal received." on every build when
@@ -124,6 +129,8 @@ def _cancellation_handlers():
 
     def _on_cancel(signum, frame):
         log.warning("Cancellation signal received.", signal=signum)
+        if signum == signal.SIGINT:
+            raise BuildCancelledByWeb()
         raise BuildCancelled(BuildCancelled.CANCELLED_BY_USER)
 
     previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
@@ -171,15 +178,16 @@ def _fail_build(api_client, build_pk: int, exc: Exception) -> None:
     _finalize_build(api_client, build_pk, state="finished")
 
 
-def _cancel_build(api_client, build_pk: int) -> None:
+def _cancel_build(api_client, build_pk: int, exc: BuildCancelled) -> None:
     """
-    Mark a Build as cancelled via the API + POST a notification.
+    Mark a Build as cancelled via the API.
 
     Only called when the signal lands outside the runner: once the runner is
     driving the build it catches ``BuildCancelled`` itself and reports it.
     """
     log.warning("Build cancelled.", build_id=build_pk)
-    _post_notification(api_client, build_pk, BuildCancelled.CANCELLED_BY_USER, {})
+    if not isinstance(exc, BuildCancelledByWeb):
+        _post_notification(api_client, build_pk, exc.message_id, {})
     _finalize_build(api_client, build_pk, state="cancelled")
 
 
@@ -276,8 +284,8 @@ def run_build(self, *, build_pk, build_api_key, environment, no_self_terminate=F
             )
         except BuildAlreadyFinished:
             return
-        except BuildCancelled:
-            _cancel_build(api_client, build_pk)
+        except BuildCancelled as exc:
+            _cancel_build(api_client, build_pk, exc)
             return
         except Exception as exc:
             _fail_build(api_client, build_pk, exc)
@@ -308,8 +316,8 @@ def run_build(self, *, build_pk, build_api_key, environment, no_self_terminate=F
         try:
             try:
                 container = start_build_container(initial_os)
-            except BuildCancelled:
-                _cancel_build(api_client, build_pk)
+            except BuildCancelled as exc:
+                _cancel_build(api_client, build_pk, exc)
                 return
             except Exception as exc:
                 # The container never came up, so the runner can't report anything.
@@ -328,10 +336,10 @@ def run_build(self, *, build_pk, build_api_key, environment, no_self_terminate=F
                     allow_private_repos=_to_bool(environment.get("RTD_ALLOW_PRIVATE_REPOS")),
                     s3_endpoint_url=environment.get("AWS_S3_ENDPOINT_URL") or None,
                 )
-        except BuildCancelled:
+        except BuildCancelled as exc:
             # Cancelled between the container starting and the runner installing its
             # own handlers; from there on the runner reports its own cancellation.
-            _cancel_build(api_client, build_pk)
+            _cancel_build(api_client, build_pk, exc)
         except SoftTimeLimitExceeded:
             # The flat ceiling in worker.celery, hit by a project whose
             # container_time_limit is above it. The runner never got to finalize the
@@ -417,7 +425,7 @@ def _fetch_build(api_client, build_pk):
     # Check for builds that were cancelled in the DB while queued in Redis.
     if build.get("state") == "cancelled":
         log.info("Build already cancelled. Skipping.", build_id=build_pk)
-        raise BuildCancelled(BuildCancelled.CANCELLED_BY_USER)
+        raise BuildCancelledByWeb()
 
     # Duplicate delivery (e.g. broker redelivery) of a build that already finished.
     if build.get("state") == "finished":
