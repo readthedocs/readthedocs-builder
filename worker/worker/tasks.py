@@ -588,7 +588,7 @@ def _on_run_build_postrun(sender, kwargs=None, **_):
             timeout_seconds=RELEASE_TIMEOUT_SECONDS,
             retries=1,
         )
-        state = instance.release(api_client, kwargs["build_pk"])
+        state = instance.release(api_client, kwargs["build_pk"], socket.gethostname())
     except Exception:
         log.exception("Failed to release the instance.")
 
