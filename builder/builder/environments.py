@@ -683,6 +683,15 @@ class BuildEnvironment:
 
         build_cmd.run()
 
+        # Logged before the command is recorded, so time lost saving it to the
+        # API shows up as a gap after this line.
+        log.info(
+            "Build command finished.",
+            command=build_cmd.get_command(),
+            exit_code=build_cmd.exit_code,
+            duration=round((build_cmd.end_time - build_cmd.start_time).total_seconds(), 1),
+        )
+
         if record:
             self.record_command(build_cmd)
 
