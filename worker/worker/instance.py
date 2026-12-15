@@ -47,15 +47,19 @@ def protect(api_client, build_pk: int, hostname: str) -> bool:
     return True
 
 
-def release(api_client, build_pk: int) -> InstanceState:
+def release(api_client, build_pk: int, hostname: str) -> InstanceState:
     """
     Ask the API to release and terminate this instance.
+
+    ``hostname`` names the instance to terminate: a build delivered to two
+    instances is claimed by only one, so the API can't tell from the build
+    which one is asking.
 
     Only ``FAILED`` (or an unreachable API) should make the caller power off
     the host.
     """
     try:
-        response = api_client.build(build_pk).instance.release.post() or {}
+        response = api_client.build(build_pk).instance.release.post({"builder": hostname}) or {}
     except Exception:
         log.exception("Failed to release the instance.")
         return InstanceState.FAILED
