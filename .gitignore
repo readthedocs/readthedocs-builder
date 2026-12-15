@@ -29,3 +29,6 @@ htmlcov/
 
 # tox
 .tox/
+
+# Agent working context
+.agents/context/
