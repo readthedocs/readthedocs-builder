@@ -154,6 +154,28 @@ class BuildDirector:
         if commit:
             self.data.build["commit"] = commit
 
+        self.record_base_commit()
+
+    def record_base_commit(self):
+        """
+        Report the base commit once the PR has merged it in.
+
+        readthedocs.org refreshes the file tree diff's base snapshot from it.
+        An API that doesn't send ``base_commit`` yet skips the check.
+        """
+        # The runner reset the build before starting, which cleared the value
+        # stored by a previous attempt on the server. Our payload was fetched
+        # before that reset, so drop it here too: otherwise ``_post_checkout``
+        # would send it back without this attempt having confirmed it.
+        self.data.build.pop("base_commit", None)
+        base_commit = self.data.version.base_commit
+        if not self.data.version.is_external or not base_commit:
+            return
+        contained = self.vcs_repository.contains_commit(base_commit)
+        log.info("Checked for the base commit.", base_commit=base_commit, contained=contained)
+        if contained:
+            self.data.build["base_commit"] = base_commit
+
     def create_vcs_environment(self):
         """Build the VCS-time :class:`BuildEnvironment` (no config yet)."""
         self.vcs_environment = self.data.environment_class(
