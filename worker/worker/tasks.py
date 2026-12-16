@@ -246,7 +246,7 @@ def run_build(self, *, build_pk, build_api_key, environment, no_self_terminate=F
     notification. Then return normally so ``task_postrun`` still fires
     and the instance self-terminates.
     """
-    structlog.contextvars.bind_contextvars(build_id=build_pk)
+    structlog.contextvars.bind_contextvars(build_id=build_pk, **instance.metadata())
     log.info("Received run_build task.", no_self_terminate=no_self_terminate)
 
     # We need the API client for both the happy path AND the fail path,

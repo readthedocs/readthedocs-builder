@@ -102,3 +102,31 @@ def test_poweroff_never_raises(monkeypatch):
     monkeypatch.setattr(instance.subprocess, "run", fail)
 
     instance.poweroff()
+
+
+TOKEN_URL = f"{instance.METADATA_URL}/api/token"
+TYPE_URL = f"{instance.METADATA_URL}/meta-data/instance-type"
+LIFECYCLE_URL = f"{instance.METADATA_URL}/meta-data/instance-life-cycle"
+
+
+def test_metadata_reads_the_instance_type_and_lifecycle(requests_mock):
+    requests_mock.put(TOKEN_URL, text="TOKEN")
+    requests_mock.get(TYPE_URL, text="m8i.large")
+    requests_mock.get(LIFECYCLE_URL, text="spot")
+
+    assert instance.metadata() == {"instance_type": "m8i.large", "instance_lifecycle": "spot"}
+    assert requests_mock.last_request.headers["X-aws-ec2-metadata-token"] == "TOKEN"
+
+
+def test_metadata_is_empty_when_the_service_is_unreachable(requests_mock):
+    requests_mock.put(TOKEN_URL, status_code=200, text="TOKEN")
+    requests_mock.get(TYPE_URL, status_code=404)
+
+    assert instance.metadata() == {}
+
+
+def test_metadata_is_not_read_under_docker_compose(requests_mock, monkeypatch):
+    monkeypatch.setenv("RTD_DOCKER_COMPOSE", "1")
+
+    assert instance.metadata() == {}
+    assert not requests_mock.called

@@ -12,6 +12,7 @@ import os
 import subprocess
 from enum import StrEnum
 
+import requests
 import structlog
 
 
@@ -28,6 +29,9 @@ class InstanceState(StrEnum):
 
 POWEROFF_COMMAND = ["sudo", "--non-interactive", "/usr/bin/systemctl", "poweroff"]
 POWEROFF_TIMEOUT_SECONDS = 30
+
+METADATA_URL = "http://169.254.169.254/latest"
+METADATA_TIMEOUT_SECONDS = 2
 
 
 def _is_docker_compose() -> bool:
@@ -85,3 +89,39 @@ def poweroff():
         subprocess.run(POWEROFF_COMMAND, check=True, timeout=POWEROFF_TIMEOUT_SECONDS)
     except Exception:
         log.exception("Power off failed; the instance needs manual cleanup.")
+
+
+def metadata() -> dict:
+    """
+    Instance type and lifecycle (``spot`` or ``on-demand``) of this host.
+
+    Bound to the build's logs: behavior differs between instance types and
+    spot instances can be reclaimed, and neither is visible in the logs otherwise.
+    Empty when the metadata service can't be reached.
+    """
+    if _is_docker_compose():
+        return {}
+    try:
+        token = requests.put(
+            f"{METADATA_URL}/api/token",
+            headers={"X-aws-ec2-metadata-token-ttl-seconds": "60"},
+            timeout=METADATA_TIMEOUT_SECONDS,
+        ).text
+        headers = {"X-aws-ec2-metadata-token": token}
+
+        def get(path):
+            response = requests.get(
+                f"{METADATA_URL}/meta-data/{path}",
+                headers=headers,
+                timeout=METADATA_TIMEOUT_SECONDS,
+            )
+            response.raise_for_status()
+            return response.text
+
+        return {
+            "instance_type": get("instance-type"),
+            "instance_lifecycle": get("instance-life-cycle"),
+        }
+    except Exception:
+        log.warning("Failed to read the instance metadata.", exc_info=True)
+        return {}
