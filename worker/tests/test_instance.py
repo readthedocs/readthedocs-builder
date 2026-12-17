@@ -1,4 +1,7 @@
+import json
 import subprocess
+
+import pytest
 
 from conftest import API_URL
 from conftest import JSON
@@ -102,3 +105,31 @@ def test_poweroff_never_raises(monkeypatch):
     monkeypatch.setattr(instance.subprocess, "run", fail)
 
     instance.poweroff()
+
+
+@pytest.fixture
+def instance_files(tmp_path, monkeypatch):
+    instance_data = tmp_path / "instance-data.json"
+    product_name = tmp_path / "product_name"
+    monkeypatch.setattr(instance, "INSTANCE_DATA_PATH", instance_data)
+    monkeypatch.setattr(instance, "PRODUCT_NAME_PATH", product_name)
+    return instance_data, product_name
+
+
+def test_metadata_reads_what_cloud_init_saved(instance_files):
+    instance_data, _ = instance_files
+    meta_data = {"instance-type": "m8i.large", "instance-life-cycle": "spot"}
+    instance_data.write_text(json.dumps({"ds": {"meta_data": meta_data}}))
+
+    assert instance.metadata() == {"instance_type": "m8i.large", "instance_lifecycle": "spot"}
+
+
+def test_metadata_falls_back_to_the_hardware_information(instance_files):
+    _, product_name = instance_files
+    product_name.write_text("m6a.large\n")
+
+    assert instance.metadata() == {"instance_type": "m6a.large"}
+
+
+def test_metadata_is_empty_off_ec2(instance_files):
+    assert instance.metadata() == {}
