@@ -1,4 +1,7 @@
+import json
 import subprocess
+
+import pytest
 
 from conftest import API_URL
 from conftest import JSON
@@ -104,29 +107,29 @@ def test_poweroff_never_raises(monkeypatch):
     instance.poweroff()
 
 
-TOKEN_URL = f"{instance.METADATA_URL}/api/token"
-TYPE_URL = f"{instance.METADATA_URL}/meta-data/instance-type"
-LIFECYCLE_URL = f"{instance.METADATA_URL}/meta-data/instance-life-cycle"
+@pytest.fixture
+def instance_files(tmp_path, monkeypatch):
+    instance_data = tmp_path / "instance-data.json"
+    product_name = tmp_path / "product_name"
+    monkeypatch.setattr(instance, "INSTANCE_DATA_PATH", instance_data)
+    monkeypatch.setattr(instance, "PRODUCT_NAME_PATH", product_name)
+    return instance_data, product_name
 
 
-def test_metadata_reads_the_instance_type_and_lifecycle(requests_mock):
-    requests_mock.put(TOKEN_URL, text="TOKEN")
-    requests_mock.get(TYPE_URL, text="m8i.large")
-    requests_mock.get(LIFECYCLE_URL, text="spot")
+def test_metadata_reads_what_cloud_init_saved(instance_files):
+    instance_data, _ = instance_files
+    meta_data = {"instance-type": "m8i.large", "instance-life-cycle": "spot"}
+    instance_data.write_text(json.dumps({"ds": {"meta_data": meta_data}}))
 
     assert instance.metadata() == {"instance_type": "m8i.large", "instance_lifecycle": "spot"}
-    assert requests_mock.last_request.headers["X-aws-ec2-metadata-token"] == "TOKEN"
 
 
-def test_metadata_is_empty_when_the_service_is_unreachable(requests_mock):
-    requests_mock.put(TOKEN_URL, status_code=200, text="TOKEN")
-    requests_mock.get(TYPE_URL, status_code=404)
+def test_metadata_falls_back_to_the_hardware_information(instance_files):
+    _, product_name = instance_files
+    product_name.write_text("m6a.large\n")
 
+    assert instance.metadata() == {"instance_type": "m6a.large"}
+
+
+def test_metadata_is_empty_off_ec2(instance_files):
     assert instance.metadata() == {}
-
-
-def test_metadata_is_not_read_under_docker_compose(requests_mock, monkeypatch):
-    monkeypatch.setenv("RTD_DOCKER_COMPOSE", "1")
-
-    assert instance.metadata() == {}
-    assert not requests_mock.called

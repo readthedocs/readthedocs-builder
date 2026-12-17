@@ -8,11 +8,12 @@ production. ``poweroff`` is the fallback when the API can't be reached: the
 launch template terminates the instance on shutdown.
 """
 
+import json
 import os
 import subprocess
 from enum import StrEnum
+from pathlib import Path
 
-import requests
 import structlog
 
 
@@ -30,8 +31,8 @@ class InstanceState(StrEnum):
 POWEROFF_COMMAND = ["sudo", "--non-interactive", "/usr/bin/systemctl", "poweroff"]
 POWEROFF_TIMEOUT_SECONDS = 30
 
-METADATA_URL = "http://169.254.169.254/latest"
-METADATA_TIMEOUT_SECONDS = 2
+INSTANCE_DATA_PATH = Path("/run/cloud-init/instance-data.json")
+PRODUCT_NAME_PATH = Path("/sys/devices/virtual/dmi/id/product_name")
 
 
 def _is_docker_compose() -> bool:
@@ -97,31 +98,23 @@ def metadata() -> dict:
 
     Bound to the build's logs: behavior differs between instance types and
     spot instances can be reclaimed, and neither is visible in the logs otherwise.
-    Empty when the metadata service can't be reached.
+    Read from what cloud-init saved at boot, falling back to the hardware
+    information for the instance type. Missing values are left out.
     """
-    if _is_docker_compose():
-        return {}
     try:
-        token = requests.put(
-            f"{METADATA_URL}/api/token",
-            headers={"X-aws-ec2-metadata-token-ttl-seconds": "60"},
-            timeout=METADATA_TIMEOUT_SECONDS,
-        ).text
-        headers = {"X-aws-ec2-metadata-token": token}
-
-        def get(path):
-            response = requests.get(
-                f"{METADATA_URL}/meta-data/{path}",
-                headers=headers,
-                timeout=METADATA_TIMEOUT_SECONDS,
-            )
-            response.raise_for_status()
-            return response.text
-
-        return {
-            "instance_type": get("instance-type"),
-            "instance_lifecycle": get("instance-life-cycle"),
-        }
+        data = json.loads(INSTANCE_DATA_PATH.read_text())["ds"]["meta_data"]
     except Exception:
-        log.warning("Failed to read the instance metadata.", exc_info=True)
-        return {}
+        data = {}
+
+    instance_type = data.get("instance-type")
+    if not instance_type:
+        try:
+            instance_type = PRODUCT_NAME_PATH.read_text().strip()
+        except OSError:
+            instance_type = None
+
+    found = {
+        "instance_type": instance_type,
+        "instance_lifecycle": data.get("instance-life-cycle"),
+    }
+    return {key: value for key, value in found.items() if value}
