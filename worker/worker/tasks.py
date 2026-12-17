@@ -247,7 +247,13 @@ def run_build(self, *, build_pk, build_api_key, environment, no_self_terminate=F
     and the instance self-terminates.
     """
     structlog.contextvars.bind_contextvars(build_id=build_pk)
-    log.info("Received run_build task.", no_self_terminate=no_self_terminate)
+    log.info(
+        "Received run_build task.",
+        no_self_terminate=no_self_terminate,
+        task_id=self.request.id,
+        # Set when the broker hands over a task another instance never acknowledged.
+        redelivered=self.request.delivery_info.get("redelivered"),
+    )
 
     # We need the API client for both the happy path AND the fail path,
     # so build it before entering the try/except.
