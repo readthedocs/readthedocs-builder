@@ -8,9 +8,11 @@ production. ``poweroff`` is the fallback when the API can't be reached: the
 launch template terminates the instance on shutdown.
 """
 
+import json
 import os
 import subprocess
 from enum import StrEnum
+from pathlib import Path
 
 import structlog
 
@@ -28,6 +30,9 @@ class InstanceState(StrEnum):
 
 POWEROFF_COMMAND = ["sudo", "--non-interactive", "/usr/bin/systemctl", "poweroff"]
 POWEROFF_TIMEOUT_SECONDS = 30
+
+INSTANCE_DATA_PATH = Path("/run/cloud-init/instance-data.json")
+PRODUCT_NAME_PATH = Path("/sys/devices/virtual/dmi/id/product_name")
 
 
 def _is_docker_compose() -> bool:
@@ -85,3 +90,31 @@ def poweroff():
         subprocess.run(POWEROFF_COMMAND, check=True, timeout=POWEROFF_TIMEOUT_SECONDS)
     except Exception:
         log.exception("Power off failed; the instance needs manual cleanup.")
+
+
+def metadata() -> dict:
+    """
+    Instance type and lifecycle (``spot`` or ``on-demand``) of this host.
+
+    Bound to the build's logs: behavior differs between instance types and
+    spot instances can be reclaimed, and neither is visible in the logs otherwise.
+    Read from what cloud-init saved at boot, falling back to the hardware
+    information for the instance type. Missing values are left out.
+    """
+    try:
+        data = json.loads(INSTANCE_DATA_PATH.read_text())["ds"]["meta_data"]
+    except Exception:
+        data = {}
+
+    instance_type = data.get("instance-type")
+    if not instance_type:
+        try:
+            instance_type = PRODUCT_NAME_PATH.read_text().strip()
+        except OSError:
+            instance_type = None
+
+    found = {
+        "instance_type": instance_type,
+        "instance_lifecycle": data.get("instance-life-cycle"),
+    }
+    return {key: value for key, value in found.items() if value}
