@@ -6,6 +6,9 @@ coupling: serialization is plain JSON, and upstream's TLS Host-header
 adapter gymnastics are handled with a plain ``Host`` request header.
 """
 
+import time
+from urllib.parse import urlparse
+
 import requests
 import slumber
 import structlog
@@ -17,6 +20,9 @@ log = structlog.get_logger(__name__)
 
 
 DEFAULT_TIMEOUT_SECONDS = 30
+
+# Well above what the API normally takes, retries included.
+SLOW_REQUEST_SECONDS = 5
 
 
 class TimeoutHTTPAdapter(requests.adapters.HTTPAdapter):
@@ -31,7 +37,19 @@ class TimeoutHTTPAdapter(requests.adapters.HTTPAdapter):
         # didn't set one, so we need to set ours explicitly.
         if kwargs.get("timeout") is None:
             kwargs["timeout"] = self._timeout
-        return super().send(request, **kwargs)
+
+        start = time.monotonic()
+        try:
+            return super().send(request, **kwargs)
+        finally:
+            duration = time.monotonic() - start
+            if duration > SLOW_REQUEST_SECONDS:
+                log.warning(
+                    "Slow API request.",
+                    method=request.method,
+                    path=urlparse(request.url).path,
+                    duration=round(duration, 1),
+                )
 
 
 def setup_api(
